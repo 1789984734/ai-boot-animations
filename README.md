@@ -71,6 +71,18 @@ cd ai-boot-animations/claude
 
 详细说明、设置文件参数和卸载见 [claude/README.md](claude/README.md)。
 
+## 用本地 MP4 作循环背景
+
+macOS 和 Windows 的设置窗口里都可以点「选择 MP4…」，把本地视频用作循环背景。Wallpaper Engine 的视频壁纸可以选择它下载的 MP4。设置会记住文件路径，也可以点「恢复默认」切回内置动画。
+
+macOS 也可以在设置窗口粘贴 Steam 创意工坊的视频壁纸链接，使用已购买 Wallpaper Engine 的 Steam 账号登录后自动下载并导入。首次支持扫码和账号密码，后续可使用保存在钥匙串里的登录会话。Mac 无需安装 Steam 桌面客户端。
+
+首次从源码构建时会自动下载 .NET SDK，用于编译随应用打包的 Steam 下载组件。
+
+## Codex 与 Antigravity 合并版（macOS）
+
+在一个菜单栏应用中分别设置两款应用，或选「两者」一次应用同一个循环背景。可选择本地 MP4 或从 Steam 创意工坊导入视频，选好后才会显示背景。从源码运行 `zsh combined/build.sh` 构建，使用方法见 [合并版说明](combined/README.txt)。
+
 ## 授权
 
 - 代码：[GPL-3.0](LICENSE)：可以自由使用和修改，发布改版时须同样开源并保留署名

@@ -15,6 +15,7 @@ using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 using System.Windows;
 using System.Windows.Controls;
@@ -43,6 +44,7 @@ namespace GPTBootAnimation
     {
         public bool PlayIntro = true;            // ChatGPT 启动时播放开屏动画
         public bool LoopBackground = true;       // 开屏后保留半透明循环背景
+        public string LoopVideoPath;
         public double FadeStartSeconds = 11.4;   // 成片里进入循环帧的时间点：甩牌落定后第 342 帧
         public double FadeDurationSeconds = 1.2; // 从不透明淡到半透明用多久
         public double ResidualAlpha = 0.25;      // 循环背景不透明度
@@ -69,6 +71,13 @@ namespace GPTBootAnimation
             return def;
         }
 
+        public static Uri LoopVideoUri(string path)
+        {
+            Uri uri;
+            return !string.IsNullOrEmpty(path) && path.EndsWith(".mp4", StringComparison.OrdinalIgnoreCase)
+                && Uri.TryCreate(path, UriKind.Absolute, out uri) && uri.IsFile && File.Exists(path) ? uri : null;
+        }
+
         public static Config Load()
         {
             var c = new Config();
@@ -81,6 +90,8 @@ namespace GPTBootAnimation
                     {
                         c.PlayIntro = B(d, "playIntro", c.PlayIntro);
                         c.LoopBackground = B(d, "loopBackground", c.LoopBackground);
+                        object loopVideoPath;
+                        if (d.TryGetValue("loopVideoPath", out loopVideoPath)) c.LoopVideoPath = loopVideoPath as string;
                         c.FadeStartSeconds = D(d, "fadeStartSeconds", c.FadeStartSeconds);
                         c.FadeDurationSeconds = D(d, "fadeDurationSeconds", c.FadeDurationSeconds);
                         c.ResidualAlpha = D(d, "residualAlpha", c.ResidualAlpha);
@@ -111,8 +122,9 @@ namespace GPTBootAnimation
         static string N(double v) { return v.ToString("0.###", CultureInfo.InvariantCulture); }
         static string L(bool v) { return v ? "true" : "false"; }
 
-        public void Save()
+        public bool Save()
         {
+            string tempPath = FilePath + "." + Guid.NewGuid().ToString("N") + ".tmp";
             try
             {
                 Directory.CreateDirectory(Dir);
@@ -123,6 +135,7 @@ namespace GPTBootAnimation
                 sb.Append("  \"fadeStartSeconds\" : " + N(FadeStartSeconds) + ",\n");
                 sb.Append("  \"introVolume\" : " + N(IntroVolume) + ",\n");
                 sb.Append("  \"loopBackground\" : " + L(LoopBackground) + ",\n");
+                if (LoopVideoPath != null) sb.Append("  \"loopVideoPath\" : " + js.Serialize(LoopVideoPath) + ",\n");
                 sb.Append("  \"playIntro\" : " + L(PlayIntro) + ",\n");
                 sb.Append("  \"residualAlpha\" : " + N(ResidualAlpha) + ",\n");
                 sb.Append("  \"showSubtitles\" : " + L(ShowSubtitles) + ",\n");
@@ -136,9 +149,20 @@ namespace GPTBootAnimation
                     sb.Append(i < Subtitles.Count - 1 ? ",\n" : "\n");
                 }
                 sb.Append("  ]\n}\n");
-                File.WriteAllText(FilePath, sb.ToString(), new UTF8Encoding(false));
+                File.WriteAllText(tempPath, sb.ToString(), new UTF8Encoding(false));
+                if (File.Exists(FilePath)) File.Replace(tempPath, FilePath, null);
+                else File.Move(tempPath, FilePath);
+                return true;
             }
-            catch (Exception e) { Log.W("设置文件写不了：" + e.Message); }
+            catch (Exception e)
+            {
+                Log.W("设置文件写不了：" + e.Message);
+                return false;
+            }
+            finally
+            {
+                try { File.Delete(tempPath); } catch { }
+            }
         }
     }
 
@@ -402,7 +426,7 @@ namespace GPTBootAnimation
         // 新的稳稳走起来后再换到上面、旧的倒回开头待命。谁都放不到文件末尾，也就没有「放完再接」那一下闪。
         public static bool ForceLegacyLoop;   // 测试用：--legacy-loop 强制老办法
         bool overlapLoop;
-        string loopFile = "loop.mp4";
+        Uri customLoopVideo;
         MediaElement handFrom, handTo; DateTime handT0;
         double handLead;                      // 新播放器起步慢多少秒，下次提前这么多开播（自动学）
         int handoffs;
@@ -443,13 +467,7 @@ namespace GPTBootAnimation
             Target = t; config = c; this.withIntro = withIntro; this.onDone = onDone;
 
             grid = new Grid { Background = withIntro ? Brushes.Black : Brushes.Transparent, ClipToBounds = true };
-            // 有 loop-x2.mp4（循环段连放两遍）就用「重叠交接」；
-            // 用户放了自己的 loop.mp4（比 loop-x2.mp4 新）或只有 loop.mp4，就用老办法，免得换的视频被无视
-            string x2 = Asset("loop-x2.mp4"), single = Asset("loop.mp4");
-            overlapLoop = !ForceLegacyLoop && File.Exists(x2)
-                && !(File.Exists(single) && File.GetLastWriteTimeUtc(single) > File.GetLastWriteTimeUtc(x2).AddSeconds(2));
-            loopFile = overlapLoop ? "loop-x2.mp4" : "loop.mp4";
-            Log.W(overlapLoop ? "循环段：重叠交接（loop-x2.mp4）" : "循环段：放完再接（loop.mp4）");
+            SelectLoopSource(Config.LoopVideoUri(c.LoopVideoPath));
             loopA = MakeLoopPlayer();
             loopB = MakeLoopPlayer();
             Panel.SetZIndex(loopA, 1); Panel.SetZIndex(loopB, 0);
@@ -458,7 +476,7 @@ namespace GPTBootAnimation
 
             if (withIntro)
             {
-                intro = MakePlayer("intro.mp4", false);
+                intro = MakePlayer(new Uri(Asset("intro.mp4"), UriKind.Absolute), false);
                 intro.Volume = config.IntroVolume;
                 Panel.SetZIndex(intro, 2);
                 grid.Children.Add(intro);
@@ -582,13 +600,22 @@ namespace GPTBootAnimation
 
         static string RectStr(Native.RECT r) { return "(" + r.Left + "," + r.Top + " " + (r.Right - r.Left) + "x" + (r.Bottom - r.Top) + ")"; }
 
-        MediaElement MakePlayer(string file, bool muted)
+        void SelectLoopSource(Uri customVideo)
+        {
+            customLoopVideo = customVideo;
+            // 内置 loop-x2.mp4 只有在没有自定义背景或较新的 loop.mp4 时才用于重叠交接。
+            string x2 = Asset("loop-x2.mp4"), single = Asset("loop.mp4");
+            overlapLoop = customVideo == null && !ForceLegacyLoop && File.Exists(x2)
+                && !(File.Exists(single) && File.GetLastWriteTimeUtc(single) > File.GetLastWriteTimeUtc(x2).AddSeconds(2));
+        }
+
+        MediaElement MakePlayer(Uri source, bool muted)
         {
             var m = new MediaElement
             {
                 LoadedBehavior = MediaState.Manual, UnloadedBehavior = MediaState.Manual,
                 Stretch = Stretch.UniformToFill, IsMuted = muted, ScrubbingEnabled = muted,
-                Source = new Uri(Asset(file), UriKind.Absolute)
+                Source = source
             };
             if (muted)
             {
@@ -597,7 +624,7 @@ namespace GPTBootAnimation
                 m.MediaOpened += delegate
                 {
                     if (primed) return; primed = true;
-                    if ((m != activeLoop && m != handTo) || phase == Phase.Intro) { m.Pause(); m.Position = TimeSpan.Zero; }
+                    if ((m != activeLoop && m != handTo) || !introGone) { m.Pause(); m.Position = TimeSpan.Zero; }
                 };
                 m.Play();
             }
@@ -606,9 +633,12 @@ namespace GPTBootAnimation
 
         MediaElement MakeLoopPlayer()
         {
-            var m = MakePlayer(loopFile, true);
+            var source = customLoopVideo ?? new Uri(Asset(overlapLoop ? "loop-x2.mp4" : "loop.mp4"), UriKind.Absolute);
+            var m = MakePlayer(source, true);
             m.MediaEnded += OnLoopEnded;
             m.MediaFailed += OnLoopFailed;
+            if (customLoopVideo != null)
+                m.MediaOpened += delegate { if (!m.HasVideo) FallBackFromLoopVideo(m); };
             return m;
         }
 
@@ -625,7 +655,19 @@ namespace GPTBootAnimation
         {
             if (s != loopA && s != loopB) return;
             Log.W("循环背景播放器报错：" + (e.ErrorException != null ? e.ErrorException.Message : "未知"));
-            LaterRebuild("播放器报错", 500);
+            if (customLoopVideo != null) FallBackFromLoopVideo((MediaElement)s);
+            else LaterRebuild("播放器报错", 500);
+        }
+
+        void FallBackFromLoopVideo(MediaElement failed)
+        {
+            // 解码回调返回后再关闭播放器。忽略已换掉的播放器发出的事件。
+            failed.Dispatcher.BeginInvoke(new Action(delegate
+            {
+                if ((failed != loopA && failed != loopB) || customLoopVideo == null) return;
+                SelectLoopSource(null);
+                RebuildLoops("自定义循环视频无法播放，切回内置背景", true);
+            }));
         }
 
         /// 关掉一个播放器并从画面里拿走
@@ -660,7 +702,10 @@ namespace GPTBootAnimation
         void CheckSwap()
         {
             if (swapFrom == null) return;
-            if (swapTo.Position.TotalSeconds > (swapFrom == intro ? 0.15 : 0.06)) { FinishSwap(); return; }
+            if (swapTo.Position.TotalSeconds > LoopReadyAfter(swapTo, swapFrom == intro ? 0.15 : 0.06))
+            {
+                FinishSwap(); return;
+            }
             if (!swapKicked && (DateTime.Now - swapT0).TotalSeconds > 1.5)
             {
                 swapKicked = true;
@@ -752,21 +797,29 @@ namespace GPTBootAnimation
         /// 把两个循环播放器都换成新的。旧的正在显示的那个先盖着，新的动起来再撤，不闪黑
         /// 不管是谁要求的重建（卡住、报错、解锁唤醒），都走这同一道门：连着修不好就放慢，
         /// 前三次隔 8 秒，之后隔 1 分钟（比如显示器关着、或者这台电脑根本解不了这个视频），返回 false 表示这次先不重建
-        bool RebuildLoops(string why)
+        bool RebuildLoops(string why, bool sourceChanged = false)
         {
             if (phase == Phase.Done || phase == Phase.Ending) return true;
             long now = clock.ElapsedMilliseconds;
-            long gap = failStreak < 3 ? 8000 : 60000;
-            if (lastRecoverMs >= 0 && now - lastRecoverMs < gap) return false;
-            failStreak++;
-            recoveries++; lastRecoverMs = now;
-            double p = -1;
-            try { if (activeLoop != null) p = activeLoop.Position.TotalSeconds; } catch { }
-            Log.W("循环背景自动恢复（" + why + "）：第 " + recoveries + " 次，已循环 " + laps + " 圈，当时进度 " + p.ToString("0.00", CultureInfo.InvariantCulture) + " 秒");
+            if (sourceChanged)
+            {
+                pendingAt = 0; failStreak = 0; lastRecoverMs = -1;
+                Log.W(why);
+            }
+            else
+            {
+                long gap = failStreak < 3 ? 8000 : 60000;
+                if (lastRecoverMs >= 0 && now - lastRecoverMs < gap) return false;
+                failStreak++;
+                recoveries++; lastRecoverMs = now;
+                double p = -1;
+                try { if (activeLoop != null) p = activeLoop.Position.TotalSeconds; } catch { }
+                Log.W("循环背景自动恢复（" + why + "）：第 " + recoveries + " 次，已循环 " + laps + " 圈，当时进度 " + p.ToString("0.00", CultureInfo.InvariantCulture) + " 秒");
+            }
             if (swapFrom != null && swapFrom == intro) FinishSwap(); // 开屏还盖着就收掉
             // 正在接缝的话，屏幕上看到的是还盖着的旧播放器，留它盖着；
             // 上一次重建的新播放器还没动起来、旧画面还盖着的话，屏幕上看到的是那个旧画面，继续让它盖着
-            var old = retiring != null ? retiring : swapFrom != null ? swapFrom : activeLoop;
+            var old = introGone ? (retiring ?? swapFrom ?? activeLoop) : null;
             swapFrom = null; swapTo = null; handFrom = null; handTo = null;
             if (retiring != null && retiring != old) DisposePlayer(retiring);
             retiring = null;
@@ -783,9 +836,15 @@ namespace GPTBootAnimation
             Panel.SetZIndex(loopA, 1); Panel.SetZIndex(loopB, 0);
             grid.Children.Add(loopA); grid.Children.Add(loopB);
             activeLoop = loopA; // MakePlayer 里已经 Play 了；activeLoop 是它，打开后不会被停在第一帧
-            verifying = true;
+            verifying = !sourceChanged;
             lastMoveMs = now; lastPos = -1;
             return true;
+        }
+
+        double LoopReadyAfter(MediaElement player, double seconds)
+        {
+            if (customLoopVideo == null || !player.NaturalDuration.HasTimeSpan) return seconds;
+            return Math.Min(seconds, player.NaturalDuration.TimeSpan.TotalSeconds / 2);
         }
 
         void CheckRetire(long now)
@@ -793,7 +852,7 @@ namespace GPTBootAnimation
             if (retiring == null) return;
             // 新播放器稳稳走过 1 秒才撤旧画面，而且 0.25 秒淡出、不是一下拿掉。
             // 云端实测：新播放器进度刚过 0.3 秒时画面还会黑一两帧，那时撤掉旧画面就闪黑；以前 2.5 秒没动也照撤，撤完是一块空白
-            if (activeLoop.Position.TotalSeconds < 1.0 && now - retireT0 < 20000) return;
+            if (activeLoop.Position.TotalSeconds < LoopReadyAfter(activeLoop, 1.0) && now - retireT0 < 20000) return;
             var r = retiring; retiring = null;
             var fade = new DoubleAnimation(0, TimeSpan.FromSeconds(0.25));
             fade.Completed += delegate { DisposePlayer(r); };
@@ -1049,6 +1108,16 @@ namespace GPTBootAnimation
             closeTop.Start();
         }
 
+        public void UpdateLoopVideo(Config c)
+        {
+            config = c;
+            if (phase == Phase.Ending || phase == Phase.Done) return;
+            var video = Config.LoopVideoUri(c.LoopVideoPath);
+            if (video == null && customLoopVideo == null) return;
+            SelectLoopSource(video);
+            RebuildLoops("切换循环背景", true);
+        }
+
         /// 菜单、设置窗口里拖滑块时实时生效
         public void Apply(Config c)
         {
@@ -1119,8 +1188,9 @@ namespace GPTBootAnimation
         readonly App app;
         CheckBox introBox, loopBox;
         Slider alphaSlider, volSlider;
-        TextBlock alphaVal, volVal;
-        bool loading;
+        TextBlock alphaVal, volVal, loopVideoLabel;
+        Button chooseLoopVideoButton, resetLoopVideoButton;
+        bool loading, checkingLoopVideo;
 
         public SettingsWindow(App app)
         {
@@ -1139,6 +1209,7 @@ namespace GPTBootAnimation
             sp.Children.Add(introBox); sp.Children.Add(loopBox);
             sp.Children.Add(new TextBlock { Text = "两个都不勾 = 原装 ChatGPT", Foreground = Brushes.Gray, FontSize = 12, Margin = new Thickness(0, 0, 0, 10) });
 
+            AddLoopVideoControls(sp);
             alphaSlider = MakeSlider(sp, "背景不透明度", 0.8, out alphaVal);
             volSlider = MakeSlider(sp, "开屏音量（再乘系统音量，系统静音就没声）", 1, out volVal);
 
@@ -1154,6 +1225,78 @@ namespace GPTBootAnimation
             sp.Children.Add(row2);
             Content = sp;
             Refresh();
+        }
+
+        void AddLoopVideoControls(StackPanel panel)
+        {
+            loopVideoLabel = new TextBlock { TextTrimming = TextTrimming.CharacterEllipsis, Margin = new Thickness(0, 0, 0, 4) };
+            panel.Children.Add(loopVideoLabel);
+            var row = new WrapPanel();
+            chooseLoopVideoButton = Btn("选择 MP4…", ChooseLoopVideo);
+            resetLoopVideoButton = Btn("恢复默认", delegate { SetLoopVideo(null); });
+            row.Children.Add(chooseLoopVideoButton);
+            row.Children.Add(resetLoopVideoButton);
+            panel.Children.Add(row);
+        }
+
+        async void ChooseLoopVideo(object sender, RoutedEventArgs e)
+        {
+            var dialog = new OpenFileDialog
+            {
+                Title = "选择循环背景视频", Filter = "MP4 视频 (*.mp4)|*.mp4",
+                CheckFileExists = true, Multiselect = false
+            };
+            if (dialog.ShowDialog(this) != true) return;
+            checkingLoopVideo = true;
+            Refresh();
+            var path = dialog.FileName;
+            var uri = Config.LoopVideoUri(path);
+            bool playable = uri != null && await CanPlayLoopVideo(uri);
+            checkingLoopVideo = false;
+            if (!IsVisible) return;
+            Refresh();
+            if (playable) SetLoopVideo(path);
+            else ShowLoopVideoError("请选择包含视频画面且可播放的 MP4 文件。");
+        }
+
+        static async Task<bool> CanPlayLoopVideo(Uri source)
+        {
+            var player = new MediaPlayer { IsMuted = true };
+            var result = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var timeout = new DispatcherTimer { Interval = TimeSpan.FromSeconds(15) };
+            player.MediaOpened += delegate
+            {
+                result.TrySetResult(player.HasVideo && player.NaturalDuration.HasTimeSpan
+                    && player.NaturalDuration.TimeSpan > TimeSpan.Zero);
+            };
+            player.MediaFailed += delegate { result.TrySetResult(false); };
+            timeout.Tick += delegate { result.TrySetResult(false); };
+            try
+            {
+                player.Open(source);
+                timeout.Start();
+                return await result.Task;
+            }
+            catch (Exception ex)
+            {
+                Log.W("视频检查失败：" + ex.Message);
+                return false;
+            }
+            finally
+            {
+                timeout.Stop();
+                player.Close();
+            }
+        }
+
+        void SetLoopVideo(string path)
+        {
+            if (!app.SetLoopVideo(path)) ShowLoopVideoError("无法保存循环背景设置。");
+        }
+
+        void ShowLoopVideoError(string message)
+        {
+            MessageBox.Show(this, message, "循环背景", MessageBoxButton.OK, MessageBoxImage.Warning);
         }
 
         static TextBlock Header(string t) { return new TextBlock { Text = t, FontWeight = FontWeights.Bold, Margin = new Thickness(0, 6, 0, 0) }; }
@@ -1184,7 +1327,20 @@ namespace GPTBootAnimation
             introBox.IsChecked = c.PlayIntro; loopBox.IsChecked = c.LoopBackground;
             alphaSlider.Value = c.ResidualAlpha; volSlider.Value = c.IntroVolume;
             alphaVal.Text = Math.Round(c.ResidualAlpha * 100) + "%"; volVal.Text = Math.Round(c.IntroVolume * 100) + "%";
+            RefreshLoopVideo(c.LoopVideoPath);
             loading = false;
+        }
+
+        void RefreshLoopVideo(string path)
+        {
+            chooseLoopVideoButton.IsEnabled = !checkingLoopVideo;
+            resetLoopVideoButton.IsEnabled = !checkingLoopVideo && path != null;
+            loopVideoLabel.ToolTip = path;
+            var uri = Config.LoopVideoUri(path);
+            if (checkingLoopVideo) loopVideoLabel.Text = "正在检查 MP4…";
+            else if (uri != null) loopVideoLabel.Text = "循环背景：" + Path.GetFileName(path);
+            else loopVideoLabel.Text = path == null
+                ? "循环背景：内置动画" : "视频文件不可用，将使用内置背景";
         }
 
         void Changed()
@@ -1323,6 +1479,20 @@ namespace GPTBootAnimation
             if (show != null) show.Apply(Config);
             if (from != settings && settings != null) settings.Refresh();
             if (from != tray) RefreshMenu();
+        }
+
+        public bool SetLoopVideo(string path)
+        {
+            string previous = Config.LoopVideoPath;
+            Config.LoopVideoPath = path;
+            if (!Config.Save())
+            {
+                Config.LoopVideoPath = previous;
+                return false;
+            }
+            if (show != null) show.UpdateLoopVideo(Config);
+            if (settings != null) settings.Refresh();
+            return true;
         }
 
         public void OpenSettings()

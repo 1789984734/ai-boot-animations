@@ -10,4 +10,5 @@ rm -rf "$HOME/Applications/AntigravityBootAnimation.app"
 rm -rf "$HOME/Library/Application Support/AntigravityBootAnimation"
 rm -f  "$HOME/Library/Logs/AntigravityBootAnimation.log"
 defaults delete io.github.celestewynne0506-pixel.antigravity-boot-animation 2>/dev/null
+/usr/bin/security delete-generic-password -s io.github.celestewynne0506-pixel.antigravity-boot-animation.SteamWorkshop -a "Steam Workshop" >/dev/null 2>&1
 echo "已卸载干净。"
