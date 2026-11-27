@@ -9,6 +9,7 @@
 import AppKit
 import AVFoundation
 import CoreImage
+import UniformTypeIdentifiers
 
 let claudeBundleID = "com.anthropic.claudefordesktop"
 let showSettingsNote = Notification.Name("io.github.celestewynne0506-pixel.claude-boot-animation.show-settings")
@@ -20,6 +21,7 @@ struct Config: Codable {
     var playIntro = true
     /// 开屏后（或不放开屏时直接）保留半透明的循环背景
     var loopBackground = true
+    var loopVideoPath: String?
     /// 成片里进入循环帧的时间点（秒）。最终成片.mp4 第 323 帧 ≈ 10.767s
     var fadeStartSeconds = 10.767
     /// 从不透明淡到半透明用多久
@@ -50,6 +52,7 @@ struct Config: Codable {
         let legacyEnabled = ((try? d.container(keyedBy: Legacy.self).decodeIfPresent(Bool.self, forKey: .enabled)) ?? nil)
         playIntro = get(.playIntro, legacyEnabled ?? def.playIntro)
         loopBackground = get(.loopBackground, def.loopBackground)
+        loopVideoPath = try? c.decodeIfPresent(String.self, forKey: .loopVideoPath)
         fadeStartSeconds = get(.fadeStartSeconds, def.fadeStartSeconds)
         fadeDurationSeconds = get(.fadeDurationSeconds, def.fadeDurationSeconds)
         residualAlpha = get(.residualAlpha, def.residualAlpha)
@@ -60,6 +63,17 @@ struct Config: Codable {
         subtitles = get(.subtitles, def.subtitles)
     }
     private enum Legacy: String, CodingKey { case enabled }
+
+    var availableLoopVideoURL: URL? {
+        guard let path = loopVideoPath, path.hasPrefix("/") else { return nil }
+        let url = URL(fileURLWithPath: path)
+        var isDirectory: ObjCBool = false
+        let files = FileManager.default
+        guard url.pathExtension.lowercased() == "mp4",
+              files.fileExists(atPath: path, isDirectory: &isDirectory), !isDirectory.boolValue,
+              files.isReadableFile(atPath: path) else { return nil }
+        return url
+    }
 
     static var dir: URL {
         FileManager.default.homeDirectoryForCurrentUser
@@ -75,10 +89,17 @@ struct Config: Codable {
         c.save()   // 补齐新字段
         return c
     }
-    func save() {
-        try? FileManager.default.createDirectory(at: Config.dir, withIntermediateDirectories: true)
-        let enc = JSONEncoder(); enc.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try? enc.encode(self).write(to: Config.file)
+    @discardableResult
+    func save() -> Bool {
+        do {
+            try FileManager.default.createDirectory(at: Config.dir, withIntermediateDirectories: true)
+            let enc = JSONEncoder(); enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+            try enc.encode(self).write(to: Config.file, options: .atomic)
+            return true
+        } catch {
+            log("保存设置失败：\(error.localizedDescription)")
+            return false
+        }
     }
 }
 
@@ -138,6 +159,18 @@ func findClaudeWindow(pid: pid_t) -> TargetWindow? {
 }
 
 // MARK: - 把成片 + 循环拼成一整条（约 8 小时），播放器全程只放一个文件，接缝不会卡；放到头再跳回循环开头
+
+func canPlayLoopVideo(_ url: URL) async -> Bool {
+    guard url.pathExtension.lowercased() == "mp4" else { return false }
+    let asset = AVURLAsset(url: url)
+    do {
+        let (playable, duration) = try await asset.load(.isPlayable, .duration)
+        guard playable, duration.seconds.isFinite, duration.seconds > 0 else { return false }
+        return try await !asset.loadTracks(withMediaType: .video).isEmpty
+    } catch {
+        return false
+    }
+}
 
 struct Timeline { let asset: AVAsset; let loopStart: CMTime }
 
@@ -329,6 +362,8 @@ final class Show {
     var activateObs: NSObjectProtocol?
     var inLoopAudio = false
     var endObserver: NSObjectProtocol?
+    var loopFailureObserver: NSObjectProtocol?
+    var loopStatusObserver: NSKeyValueObservation?
     var lastTarget = -1
     var lastFrame = NSRect.zero
     var sysAnim = false          // 窗口在做系统动画（最小化、还原、缩放、分屏）时浮层先藏起来
@@ -367,11 +402,18 @@ final class Show {
 
         // 一整条（约 8 小时）放完后跳回循环段开头继续，背景不会掉
         endObserver = NotificationCenter.default.addObserver(
-            forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak self] _ in
-            guard let self, self.phase != .done else { return }
-            log("时间线放到头，跳回循环开头继续")
-            self.player.seek(to: self.timeline.loopStart, toleranceBefore: .zero, toleranceAfter: .zero)
+            forName: .AVPlayerItemDidPlayToEndTime, object: nil, queue: .main) { [weak self] note in
+            guard let self, let playing = note.object as? AVPlayerItem,
+                  playing === self.player.currentItem, self.phase != .done else { return }
+            let isBundled = playing === self.item
+            if isBundled { log("时间线放到头，跳回循环开头继续") }
+            let start = isBundled ? self.timeline.loopStart : .zero
+            self.player.seek(to: start, toleranceBefore: .zero, toleranceAfter: .zero)
             self.player.play()
+        }
+        loopFailureObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemFailedToPlayToEndTime, object: nil, queue: .main) { [weak self] note in
+            if let failed = note.object as? AVPlayerItem { self?.fallBackFromLoopVideo(failed) }
         }
 
         if withIntro {
@@ -388,9 +430,13 @@ final class Show {
             }
             // 开屏音轨放完（成片结束、进入循环文件）时，音量换成循环背景音量
             volObserver = player.addBoundaryTimeObserver(forTimes: [NSValue(time: timeline.loopStart)], queue: .main) { [weak self] in
-                guard let self, self.phase == .revealed else { return }
+                guard let self, !self.inLoopAudio else { return }
+                self.reveal()
+                guard self.phase == .revealed else { return }
                 self.inLoopAudio = true
-                self.rampVolume(to: 0, over: 1.5)   // 循环段只是风声，静音
+                if !self.playConfiguredLoopVideo() {
+                    self.rampVolume(to: 0, over: 1.5)
+                }
             }
         } else {
             phase = .revealed
@@ -408,7 +454,7 @@ final class Show {
         }
         overlay.orderFront(nil)
         overlay.order(.above, relativeTo: target.number)
-        player.play()
+        if withIntro || !playConfiguredLoopVideo() { player.play() }
         log(withIntro ? "开始播放开屏动画，Claude 窗口 \(target.number) \(target.cocoaFrame)"
                       : "直接开启循环背景，Claude 窗口 \(target.number)")
         if !withIntro {
@@ -504,19 +550,70 @@ final class Show {
             snap.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
             playerView.layer!.addSublayer(snap)
         }
-        player.seek(to: timeline.loopStart, toleranceBefore: .zero, toleranceAfter: .zero) { _ in
-            DispatchQueue.main.async {
-                CATransaction.begin()
-                CATransaction.setAnimationDuration(0.9)
-                CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: .easeInEaseOut))
-                CATransaction.setCompletionBlock { snap.removeFromSuperlayer() }
-                snap.opacity = 0
-                CATransaction.commit()
-            }
+        let fadeSnapshot = {
+            CATransaction.begin()
+            CATransaction.setAnimationDuration(0.9)
+            CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: .easeInEaseOut))
+            CATransaction.setCompletionBlock { snap.removeFromSuperlayer() }
+            snap.opacity = 0
+            CATransaction.commit()
         }
         inLoopAudio = true
-        rampVolume(to: 0, over: 0.9)   // 开屏音效随画面一起淡出，循环背景静音
+        if playConfiguredLoopVideo() {
+            fadeSnapshot()
+        } else {
+            player.seek(to: timeline.loopStart, toleranceBefore: .zero, toleranceAfter: .zero) { _ in
+                DispatchQueue.main.async { fadeSnapshot() }
+            }
+            rampVolume(to: 0, over: 0.9)
+        }
         reveal(quick: true)
+    }
+
+    func updateLoopVideo(_ c: Config) {
+        config = c
+        if phase == .revealed && inLoopAudio { _ = playConfiguredLoopVideo() }
+    }
+
+    // 自定义视频单独播放，保留它自己的尺寸和旋转信息。
+    private func playConfiguredLoopVideo() -> Bool {
+        guard let url = config.availableLoopVideoURL else {
+            restoreBundledLoop()
+            return false
+        }
+        let custom = AVPlayerItem(url: url)
+        loopStatusObserver = custom.observe(\.status) { [weak self] failed, _ in
+            guard failed.status == .failed else { return }
+            DispatchQueue.main.async { [weak self] in self?.fallBackFromLoopVideo(failed) }
+        }
+        if let o = timeObserver { player.removeTimeObserver(o); timeObserver = nil }
+        if let o = volObserver { player.removeTimeObserver(o); volObserver = nil }
+        hideSubtitles()
+        rampTimer?.invalidate()
+        player.volume = 0
+        player.replaceCurrentItem(with: custom)
+        player.play()
+        return true
+    }
+
+    private func fallBackFromLoopVideo(_ failed: AVPlayerItem) {
+        guard phase == .revealed, failed === player.currentItem, failed !== item else { return }
+        log("自定义循环视频无法播放，切回内置背景")
+        restoreBundledLoop()
+    }
+
+    private func restoreBundledLoop() {
+        guard player.currentItem !== item else { return }
+        loopStatusObserver = nil
+        player.pause()
+        player.replaceCurrentItem(with: item)
+        player.seek(to: timeline.loopStart, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] completed in
+            guard completed else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.phase == .revealed, self.player.currentItem === self.item else { return }
+                self.player.play()
+            }
+        }
     }
 
     func currentFrameImage() -> CGImage? {
@@ -609,6 +706,8 @@ final class Show {
         if let o = volObserver { player.removeTimeObserver(o) }
         if let o = subObserver { player.removeTimeObserver(o) }
         if let o = endObserver { NotificationCenter.default.removeObserver(o) }
+        if let o = loopFailureObserver { NotificationCenter.default.removeObserver(o) }
+        loopStatusObserver = nil
         if let o = activateObs { NSWorkspace.shared.notificationCenter.removeObserver(o) }
         player.pause(); player.replaceCurrentItem(with: nil)
         overlay.removeChildWindow(skipWin); overlay.removeChildWindow(subWin)
@@ -651,18 +750,27 @@ final class SliderRow: NSView {
 final class SettingsWindow: NSWindowController {
     let intro = NSButton(checkboxWithTitle: "打开 Claude 时播放开屏动画", target: nil, action: nil)
     let loop = NSButton(checkboxWithTitle: "保留循环背景", target: nil, action: nil)
+    let loopVideoLabel = NSTextField(labelWithString: "")
+    let chooseLoopVideoButton = NSButton(title: "选择 MP4…", target: nil, action: nil)
+    let resetLoopVideoButton = NSButton(title: "恢复默认", target: nil, action: nil)
+    let importWorkshopButton = NSButton(title: "从 Steam 创意工坊导入…", target: nil, action: nil)
+    private var workshopSheet: SteamWorkshopSheet?
+    var checkingLoopVideo = false
     var rows: [SliderRow] = []
     weak var app: AppDelegate?
 
     init(app: AppDelegate) {
         self.app = app
-        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 300, height: 360),
+        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 300, height: 457),
                          styleMask: [.titled, .closable], backing: .buffered, defer: false)
         w.title = "Claude 开机动画"
         w.isReleasedWhenClosed = false
         super.init(window: w)
         intro.target = self; intro.action = #selector(toggled)
         loop.target = self; loop.action = #selector(toggled)
+        chooseLoopVideoButton.target = self; chooseLoopVideoButton.action = #selector(chooseLoopVideo)
+        resetLoopVideoButton.target = self; resetLoopVideoButton.action = #selector(resetLoopVideo)
+        importWorkshopButton.target = self; importWorkshopButton.action = #selector(importWorkshopVideo)
         let c = app.config
         let r1 = SliderRow(title: "背景不透明度", value: c.residualAlpha, max: 0.8)
         r1.onChange = { [weak app] v in app?.update { $0.residualAlpha = v } }
@@ -676,10 +784,14 @@ final class SettingsWindow: NSWindowController {
         tip.font = .systemFont(ofSize: 11); tip.textColor = .secondaryLabelColor
         for r in rows { r.widthAnchor.constraint(equalToConstant: 260).isActive = true
                         r.heightAnchor.constraint(equalToConstant: 46).isActive = true }
-        let stack = NSStackView(views: [intro, loop] + rows + [b1, b2, b3, tip])
+        loopVideoLabel.lineBreakMode = .byTruncatingMiddle
+        loopVideoLabel.widthAnchor.constraint(equalToConstant: 260).isActive = true
+        let videoButtons = NSStackView(views: [chooseLoopVideoButton, resetLoopVideoButton])
+        videoButtons.spacing = 8
+        let stack = NSStackView(views: [intro, loop, loopVideoLabel, videoButtons, importWorkshopButton] + rows + [b1, b2, b3, tip])
         stack.orientation = .vertical; stack.alignment = .leading; stack.spacing = 10
         stack.edgeInsets = NSEdgeInsets(top: 18, left: 20, bottom: 18, right: 20)
-        stack.setCustomSpacing(16, after: loop); stack.setCustomSpacing(16, after: r2)
+        stack.setCustomSpacing(16, after: importWorkshopButton); stack.setCustomSpacing(16, after: r2)
         tip.preferredMaxLayoutWidth = 260
         w.contentView = stack
         refresh()
@@ -693,7 +805,74 @@ final class SettingsWindow: NSWindowController {
         rows[0].slider.doubleValue = c.residualAlpha
         rows[1].slider.doubleValue = c.introVolume
         rows.forEach { $0.refreshLabel() }
+        chooseLoopVideoButton.isEnabled = !checkingLoopVideo
+        importWorkshopButton.isEnabled = !checkingLoopVideo
+        resetLoopVideoButton.isEnabled = !checkingLoopVideo && c.loopVideoPath != nil
+        loopVideoLabel.toolTip = c.loopVideoPath
+        if checkingLoopVideo {
+            loopVideoLabel.stringValue = "正在检查 MP4…"
+        } else if let url = c.availableLoopVideoURL {
+            loopVideoLabel.stringValue = "循环背景：\(url.lastPathComponent)"
+        } else {
+            loopVideoLabel.stringValue = c.loopVideoPath == nil
+                ? "循环背景：内置动画" : "视频文件不可用，将使用内置背景"
+        }
     }
+
+    @objc private func chooseLoopVideo() {
+        guard let window else { return }
+        let panel = NSOpenPanel()
+        panel.title = "选择循环背景视频"
+        panel.allowedContentTypes = [.mpeg4Movie]
+        panel.beginSheetModal(for: window) { [weak self] response in
+            guard response == .OK, let url = panel.url else { return }
+            self?.checkLoopVideo(url)
+        }
+    }
+
+    @objc private func importWorkshopVideo() {
+        guard let window, window.attachedSheet == nil else { return }
+        let sheet = SteamWorkshopSheet(importer: SteamWorkshopImporter(appSupport: Config.dir)) { [weak app] url in
+            app?.setLoopVideo(url.path) == true
+        }
+        guard let panel = sheet.window else { return }
+        workshopSheet = sheet
+        window.beginSheet(panel) { [weak self] _ in self?.workshopSheet = nil }
+    }
+
+    private func checkLoopVideo(_ url: URL) {
+        checkingLoopVideo = true
+        refresh()
+        Task { @MainActor [weak self] in
+            let playable = await canPlayLoopVideo(url)
+            guard let self else { return }
+            self.checkingLoopVideo = false
+            self.refresh()
+            guard self.window?.isVisible == true else { return }
+            if playable {
+                self.setLoopVideo(url.path)
+            } else {
+                self.showLoopVideoError("请选择包含视频画面且可播放的 MP4 文件。")
+            }
+        }
+    }
+
+    @objc private func resetLoopVideo() { setLoopVideo(nil) }
+
+    private func setLoopVideo(_ path: String?) {
+        if app?.setLoopVideo(path) == false {
+            showLoopVideoError("无法保存循环背景设置。")
+        }
+    }
+
+    private func showLoopVideoError(_ message: String) {
+        guard let window else { return }
+        let alert = NSAlert()
+        alert.messageText = message
+        alert.alertStyle = .warning
+        alert.beginSheetModal(for: window)
+    }
+
     @objc func toggled() {
         app?.update { $0.playIntro = intro.state == .on; $0.loopBackground = loop.state == .on }
         app?.refreshMenu()
@@ -884,6 +1063,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         change(&config); config.save(); show?.apply(config)
     }
 
+    func setLoopVideo(_ path: String?) -> Bool {
+        var updated = config
+        updated.loopVideoPath = path
+        guard updated.save() else { return false }
+        config = updated
+        show?.updateLoopVideo(config)
+        refreshMenu()
+        return true
+    }
+
     @objc func toggleIntro() { update { $0.playIntro.toggle() }; refreshMenu(); log("开屏动画 → \(config.playIntro)") }
     @objc func toggleLoop() { update { $0.loopBackground.toggle() }; refreshMenu(); log("循环背景 → \(config.loopBackground)") }
     @objc func previewIntro() { show?.teardown(); _ = startOnCurrentWindow(withIntro: true, exitWhenDone: false) }
@@ -904,6 +1093,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let fm = FileManager.default, home = fm.homeDirectoryForCurrentUser
         let label = "io.github.celestewynne0506-pixel.claude-boot-animation"
         try? fm.removeItem(at: home.appendingPathComponent("Library/LaunchAgents/\(label).plist"))
+        try? SteamWorkshopKeychain().clear()
         try? fm.removeItem(at: Config.dir)
         try? fm.removeItem(at: logURL)
         try? fm.removeItem(at: home.appendingPathComponent("Library/Preferences/\(label).plist"))

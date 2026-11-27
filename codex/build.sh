@@ -14,10 +14,12 @@ command -v swiftc >/dev/null || { echo "需要先装 Xcode 命令行工具：xco
 APP=build/GPTBootAnimation.app
 rm -rf "$APP"; mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 # 同时编出 Apple 芯片和 Intel 两份，再合成一个通用程序
+WORKSHOP=../workshop
 TMPB=$(mktemp -d)
 for ARCH in arm64 x86_64; do
-  swiftc -O -target $ARCH-apple-macos13 -o "$TMPB/$ARCH" Sources/main.swift \
-    -framework AppKit -framework AVFoundation 2> >(grep -v -E 'deprecated|^\s*(\||`|[0-9]+ \|)' >&2)
+  swiftc -O -target $ARCH-apple-macos13 -o "$TMPB/$ARCH" Sources/main.swift ../macos/AnimationPlayback.swift \
+    "$WORKSHOP/SteamWorkshop.swift" "$WORKSHOP/SteamWorkshopSheet.swift" \
+    -framework AppKit -framework AVFoundation -framework Security 2> >(grep -v -E 'deprecated|^\s*(\||`|[0-9]+ \|)' >&2)
 done
 lipo -create "$TMPB/arm64" "$TMPB/x86_64" -output "$APP/Contents/MacOS/GPTBootAnimation"
 rm -rf "$TMPB"
@@ -42,5 +44,6 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <key>LSUIElement</key><true/>
 </dict></plist>
 PLIST
+zsh "$WORKSHOP/build-helper.sh" "$APP/Contents/Helpers" "$APP/Contents/Resources"
 codesign --force --sign - "$APP" 2>/dev/null
 echo "打包完成：$APP"

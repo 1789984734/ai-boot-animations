@@ -1,0 +1,168 @@
+--- a/global.json
++++ b/global.json
+@@ -3,2 +3,2 @@
+-    "version": "9.0.100",
+-    "rollForward": "latestMinor"
++    "version": "10.0.100",
++    "rollForward": "latestFeature"
+--- a/DepotDownloader/AccountSettingsStore.cs
++++ b/DepotDownloader/AccountSettingsStore.cs
+@@ -9 +8,0 @@
+-using System.IO.IsolatedStorage;
+@@ -45 +43,0 @@
+-        static readonly IsolatedStorageFile IsolatedStorage = IsolatedStorageFile.GetUserStoreForAssembly();
+@@ -52 +50 @@
+-            if (IsolatedStorage.FileExists(filename))
++            if (File.Exists(filename))
+@@ -56 +54 @@
+-                    using var fs = IsolatedStorage.OpenFile(filename, FileMode.Open, FileAccess.Read);
++                    using var fs = File.Open(filename, FileMode.Open, FileAccess.Read);
+@@ -81 +79 @@
+-                using var fs = IsolatedStorage.OpenFile(Instance.FileName, FileMode.Create, FileAccess.Write);
++                using var fs = File.Open(Instance.FileName, FileMode.Create, FileAccess.Write);
+--- a/DepotDownloader/DepotDownloader.csproj
++++ b/DepotDownloader/DepotDownloader.csproj
+@@ -4 +4 @@
+-    <TargetFramework>net9.0</TargetFramework>
++    <TargetFramework>net10.0</TargetFramework>
+@@ -29 +28,0 @@
+-    <PackageReference Include="QRCoder" Version="1.6.0" />
+--- a/DepotDownloader/ContentDownloader.cs
++++ b/DepotDownloader/ContentDownloader.cs
+@@ -87,0 +88,7 @@
++            if (string.IsNullOrEmpty(filename) || filename.Any(char.IsControl))
++                return false;
++
++            filename = filename.Replace('\\', '/');
++            if (filename.Split('/').Any(part => part.Length == 0 || part is "." or ".."))
++                return false;
++
+@@ -90,2 +96,0 @@
+-
+-            filename = filename.Replace('\\', '/');
+@@ -380,0 +386,3 @@
++            if (!TestIsFileIncluded(fileName))
++                throw new ContentDownloaderException("The workshop file name is not eligible for this import.");
++
+@@ -436,0 +445 @@
++                    Console.WriteLine("WORKSHOP_NO_LICENSE");
+--- a/DepotDownloader/Program.cs
++++ b/DepotDownloader/Program.cs
+@@ -360 +360 @@
+-                        Console.Write("Enter account password for \"{0}\": ", username);
++                        Console.WriteLine("WORKSHOP_PASSWORD");
+--- a/DepotDownloader/Steam3Session.cs
++++ b/DepotDownloader/Steam3Session.cs
+@@ -11 +10,0 @@
+-using QRCoder;
+@@ -460,0 +460 @@
++                            Console.WriteLine("WORKSHOP_AUTH_FAILED");
+@@ -497,0 +498 @@
++                            Console.WriteLine("WORKSHOP_AUTH_FAILED");
+@@ -537,0 +539 @@
++                        Console.WriteLine("WORKSHOP_AUTH_FAILED");
+@@ -615 +617 @@
+-                        Console.Write("Please enter your 2 factor auth code from your authenticator app: ");
++                        Console.WriteLine("WORKSHOP_CODE app");
+@@ -625 +627 @@
+-                    Console.WriteLine($"Access token was rejected ({loggedOn.Result}).");
++                    Console.WriteLine("WORKSHOP_SESSION_EXPIRED");
+@@ -633 +635 @@
+-                        Console.Write("Please enter the authentication code sent to your email address: ");
++                        Console.WriteLine("WORKSHOP_CODE email");
+@@ -662,0 +665 @@
++                Console.WriteLine("WORKSHOP_AUTH_FAILED");
+@@ -672,0 +676 @@
++            if (logonDetails.Username != null) Console.WriteLine("WORKSHOP_SIGNED_IN " + logonDetails.Username);
+@@ -705,12 +709 @@
+-            // Encode the link as a QR code
+-            using var qrGenerator = new QRCodeGenerator();
+-            var qrCodeData = qrGenerator.CreateQrCode(challengeUrl, QRCodeGenerator.ECCLevel.L);
+-            using var qrCode = new AsciiQRCode(qrCodeData);
+-            var qrCodeAsAsciiArt = qrCode.GetLineByLineGraphic(1, drawQuietZones: true);
+-
+-            Console.WriteLine("Use the Steam Mobile App to sign in with this QR code:");
+-
+-            foreach (var line in qrCodeAsAsciiArt)
+-            {
+-                Console.WriteLine(line);
+-            }
++            Console.WriteLine("WORKSHOP_QR " + challengeUrl);
+--- a/DepotDownloader/ConsoleAuthenticator.cs
++++ b/DepotDownloader/ConsoleAuthenticator.cs
+@@ -4,0 +5 @@
++using System.IO;
+@@ -10 +10,0 @@
+-    // This is practically copied from https://github.com/SteamRE/SteamKit/blob/master/SteamKit2/SteamKit2/Steam/Authentication/UserConsoleAuthenticator.cs
+@@ -13 +12,0 @@
+-        /// <inheritdoc />
+@@ -14,0 +14,6 @@
++            => ReadCodeAsync("app", previousCodeWasIncorrect);
++
++        public Task<string> GetEmailCodeAsync(string email, bool previousCodeWasIncorrect)
++            => ReadCodeAsync("email", previousCodeWasIncorrect);
++
++        public async Task<bool> AcceptDeviceConfirmationAsync()
+@@ -16,20 +21,2 @@
+-            if (previousCodeWasIncorrect)
+-            {
+-                Console.Error.WriteLine("The previous 2-factor auth code you have provided is incorrect.");
+-            }
+-
+-            string code;
+-
+-            do
+-            {
+-                Console.Error.Write("STEAM GUARD! Please enter your 2-factor auth code from your authenticator app: ");
+-                code = Console.ReadLine()?.Trim();
+-
+-                if (code == null)
+-                {
+-                    break;
+-                }
+-            }
+-            while (string.IsNullOrEmpty(code));
+-
+-            return Task.FromResult(code!);
++            Console.WriteLine("WORKSHOP_APPROVAL");
++            return await Console.In.ReadLineAsync() != "code";
+@@ -38,2 +25 @@
+-        /// <inheritdoc />
+-        public Task<string> GetEmailCodeAsync(string email, bool previousCodeWasIncorrect)
++        private static async Task<string> ReadCodeAsync(string source, bool previousCodeWasIncorrect)
+@@ -41,33 +27,2 @@
+-            if (previousCodeWasIncorrect)
+-            {
+-                Console.Error.WriteLine("The previous 2-factor auth code you have provided is incorrect.");
+-            }
+-
+-            string code;
+-
+-            do
+-            {
+-                Console.Error.Write($"STEAM GUARD! Please enter the auth code sent to the email at {email}: ");
+-                code = Console.ReadLine()?.Trim();
+-
+-                if (code == null)
+-                {
+-                    break;
+-                }
+-            }
+-            while (string.IsNullOrEmpty(code));
+-
+-            return Task.FromResult(code!);
+-        }
+-
+-        /// <inheritdoc />
+-        public Task<bool> AcceptDeviceConfirmationAsync()
+-        {
+-            if (ContentDownloader.Config.SkipAppConfirmation)
+-            {
+-                return Task.FromResult(false);
+-            }
+-
+-            Console.Error.WriteLine("STEAM GUARD! Use the Steam Mobile App to confirm your sign in...");
+-
+-            return Task.FromResult(true);
++            Console.WriteLine($"WORKSHOP_CODE {source}{(previousCodeWasIncorrect ? " retry" : "")}");
++            return await Console.In.ReadLineAsync() ?? throw new EndOfStreamException();
