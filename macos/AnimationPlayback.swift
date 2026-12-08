@@ -103,42 +103,114 @@ func log(_ msg: String) {
     }
 }
 
-// MARK: - 找 ChatGPT 的主窗口（只读位置、PID、层级，不读标题，不需要任何授权）
+// MARK: - 窗口跟踪（读取窗口位置、PID 和层级）
 
-struct TargetWindow { let number: Int; let cocoaFrame: NSRect; let coveredByOtherApp: Bool }
+struct TargetWindow {
+    struct Dialog: Equatable {
+        let number: Int
+        let anchor: Int
+    }
 
-func findTargetWindow(pid: pid_t) -> TargetWindow? {
+    let number: Int
+    let cocoaFrame: NSRect
+    let covered: Bool
+    let fullyCovered: Bool
+    let overlayAboveTarget: Bool
+    let overlayNeedsOrdering: Bool
+    let overlayFrame: NSRect?
+    let dialog: Dialog?
+}
+
+private struct OnScreenWindow {
+    let number: Int
+    let owner: pid_t
+    let layer: Int
+    let bounds: CGRect
+    let alpha: Double
+
+    init?(_ info: [String: Any]) {
+        guard let number = info[kCGWindowNumber as String] as? Int,
+              let owner = info[kCGWindowOwnerPID as String] as? pid_t,
+              let layer = info[kCGWindowLayer as String] as? Int, layer >= 0,
+              let dimensions = info[kCGWindowBounds as String] as? [String: CGFloat] else { return nil }
+        let alpha = info[kCGWindowAlpha as String] as? Double ?? 1
+        guard alpha > 0 else { return nil }
+        self.number = number
+        self.owner = owner
+        self.layer = layer
+        self.alpha = alpha
+        bounds = CGRect(x: dimensions["X"] ?? 0, y: dimensions["Y"] ?? 0,
+                        width: dimensions["Width"] ?? 0, height: dimensions["Height"] ?? 0)
+    }
+
+    var area: CGFloat { bounds.width * bounds.height }
+    var canBeMainWindow: Bool { layer == 0 && bounds.width >= 300 && bounds.height >= 200 }
+
+    func overlapsAsDialog(_ target: OnScreenWindow) -> Bool {
+        let intersection = bounds.intersection(target.bounds)
+        return alpha >= 0.98 && bounds.width >= 80 && bounds.height >= 40
+            && intersection.width >= 20 && intersection.height >= 20
+    }
+
+    func resemblesDialog(on target: OnScreenWindow) -> Bool {
+        let alignedWithTop = abs(bounds.midX - target.bounds.midX) <= 4
+            && bounds.minY >= target.bounds.minY - 2 && bounds.minY <= target.bounds.minY + 80
+        let smallerPanel = bounds.width <= target.bounds.width && bounds.height <= target.bounds.height
+            && area <= target.area * 0.7
+        return alignedWithTop || smallerPanel
+    }
+}
+
+private func mainWindow(in windows: [OnScreenWindow], pid: pid_t, preferred: Int?) -> OnScreenWindow? {
+    let candidates = windows.lazy.filter { $0.owner == pid && $0.canBeMainWindow }
+    guard let main = candidates.first(where: { $0.number == preferred })
+        ?? candidates.max(by: { $0.area < $1.area }) else { return nil }
+    // 同一进程的另一扇主窗口可以接管浮层，贴在顶部的 sheet 和较小的面板不参与切换。
+    return candidates.prefix(while: { $0.number != main.number }).first {
+        $0.overlapsAsDialog(main) && !$0.resemblesDialog(on: main)
+    } ?? main
+}
+
+func findTargetWindow(pid: pid_t, preferred: Int? = nil, overlayNumber: Int? = nil) -> TargetWindow? {
     guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
-                                                kCGNullWindowID) as? [[String: Any]] else { return nil }
-    var best: (Int, CGRect)?
-    for w in list {
-        guard (w[kCGWindowOwnerPID as String] as? Int32) == pid,
-              (w[kCGWindowLayer as String] as? Int) == 0,
-              let num = w[kCGWindowNumber as String] as? Int,
-              let b = w[kCGWindowBounds as String] as? [String: CGFloat] else { continue }
-        if let a = w[kCGWindowAlpha as String] as? Double, a <= 0 { continue }
-        let r = CGRect(x: b["X"] ?? 0, y: b["Y"] ?? 0, width: b["Width"] ?? 0, height: b["Height"] ?? 0)
-        if r.width < 300 || r.height < 200 { continue }
-        if best == nil || r.width * r.height > best!.1.width * best!.1.height { best = (num, r) }
-    }
-    guard let (num, r) = best, let primary = NSScreen.screens.first else { return nil }
-    // 列表由前到后排；排在 ChatGPT 窗口前面、又和它重叠的别家窗口，代表 ChatGPT 窗口被盖住了
-    let me = getpid()
-    var covered = false
-    for w in list {
-        if (w[kCGWindowNumber as String] as? Int) == num { break }
-        guard let owner = w[kCGWindowOwnerPID as String] as? Int32, owner != pid, owner != me,
-              (w[kCGWindowLayer as String] as? Int) == 0,
-              let b = w[kCGWindowBounds as String] as? [String: CGFloat] else { continue }
-        if let a = w[kCGWindowAlpha as String] as? Double, a <= 0 { continue }
-        if CGRect(x: b["X"] ?? 0, y: b["Y"] ?? 0, width: b["Width"] ?? 0, height: b["Height"] ?? 0).intersects(r) {
-            covered = true; break
+                                               kCGNullWindowID) as? [[String: Any]],
+          let primary = NSScreen.screens.first else { return nil }
+    let windows = list.compactMap(OnScreenWindow.init)
+    // 两路背景都可能出现在窗口列表里。设置和导入面板仍参与遮挡判断。
+    let playbackWindows = Set(NSApp.windows.lazy.filter { $0 is OverlayWindow }.map(\.windowNumber))
+    guard let target = mainWindow(in: windows.filter { !playbackWindows.contains($0.number) },
+                                  pid: pid, preferred: preferred) else { return nil }
+
+    var overlayAboveTarget = false
+    var coverBelowOverlay = false
+    var lowestCover: Int?
+    var lowestDialog: Int?
+    var fullyCovered = false
+    for window in windows.prefix(while: { $0.number != target.number }) {
+        if window.number == overlayNumber {
+            overlayAboveTarget = true
+            continue
         }
+        guard window.layer == 0, !playbackWindows.contains(window.number),
+              window.bounds.intersects(target.bounds) else { continue }
+        if window.owner == pid {
+            guard window.overlapsAsDialog(target) else { continue }
+            lowestDialog = window.number
+        }
+        lowestCover = window.number
+        coverBelowOverlay = coverBelowOverlay || overlayAboveTarget
+        fullyCovered = fullyCovered || (window.alpha >= 1 && window.bounds.contains(target.bounds))
     }
-    // CG 坐标原点在主屏左上角，Cocoa 在主屏左下角
-    let y = primary.frame.height - r.origin.y - r.height
-    return TargetWindow(number: num, cocoaFrame: NSRect(x: r.origin.x, y: y, width: r.width, height: r.height),
-                        coveredByOtherApp: covered)
+    let dialog = lowestDialog.flatMap { number in lowestCover.map { TargetWindow.Dialog(number: number, anchor: $0) } }
+    func cocoaFrame(_ bounds: CGRect) -> NSRect {
+        NSRect(x: bounds.minX, y: primary.frame.height - bounds.maxY, width: bounds.width, height: bounds.height)
+    }
+    // 目标与浮层必须在同一份快照里比较，切桌面时分别取样会看到不同帧。
+    let overlayFrame = windows.first { $0.number == overlayNumber }.map { cocoaFrame($0.bounds) }
+    return TargetWindow(number: target.number, cocoaFrame: cocoaFrame(target.bounds), covered: lowestCover != nil,
+                        fullyCovered: fullyCovered, overlayAboveTarget: overlayAboveTarget,
+                        overlayNeedsOrdering: !overlayAboveTarget || coverBelowOverlay,
+                        overlayFrame: overlayFrame, dialog: dialog)
 }
 
 // MARK: - 把成片 + 循环拼成一整条（约 8 小时），播放器全程只放一个文件，接缝不会卡；放到头再跳回循环开头
@@ -302,8 +374,10 @@ final class SubtitleView: NSView {
     override func layout() { super.layout(); layoutLabel() }
 }
 
+private final class OverlayWindow: NSWindow {}
+
 func makeBorderlessWindow(_ frame: NSRect) -> NSWindow {
-    let w = NSWindow(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
+    let w = OverlayWindow(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
     w.isOpaque = false
     w.backgroundColor = .clear
     w.hasShadow = false
@@ -323,6 +397,20 @@ final class Show {
         case bundled(Timeline, withIntro: Bool)
         case loop(URL)
     }
+
+    private struct DialogOrdering {
+        let target: Int
+        let dialog: TargetWindow.Dialog
+        var attempts = 0
+        var lastAttempt: TimeInterval?
+    }
+
+    private enum SpaceState { case stable, sliding, away }
+
+    private static let idleTrackingInterval: TimeInterval = 0.1
+    private static let coveredTrackingInterval: TimeInterval = 0.5
+    private static let dragReleaseGrace: TimeInterval = 0.06
+    private static let spaceSnapshotGrace: TimeInterval = 1
 
     let pid: pid_t
     var config: Config
@@ -345,13 +433,19 @@ final class Show {
     var timeObserver: Any?
     var volObserver: Any?
     var readyObs: NSKeyValueObservation?
-    var activateObs: NSObjectProtocol?
+    private var workspaceObservers: [NSObjectProtocol] = []
+    private var mouseMonitor: Any?
+    private var dragTrackingUntil: TimeInterval = 0
+    private var dialogOrdering: DialogOrdering?
+    private var spaceState = SpaceState.stable
+    private var overlayMissingSince: TimeInterval?
+    private var lastCovered = false
     var inLoopAudio = false
     private var pausedForFocus = false
     var endObserver: NSObjectProtocol?
     var loopFailureObserver: NSObjectProtocol?
     var loopStatusObserver: NSKeyValueObservation?
-    var lastTarget = -1
+    private var lastTarget: Int
     var lastFrame = NSRect.zero
     var sysAnim = false          // 窗口在做系统动画（最小化、还原、缩放、分屏）时浮层先藏起来
     var stableSince = Date()
@@ -359,6 +453,7 @@ final class Show {
     init(pid: pid_t, target: TargetWindow, config: Config, source: Source,
          targetName: String = "ChatGPT", onDone: @escaping () -> Void) {
         self.pid = pid; self.config = config; self.onDone = onDone
+        lastTarget = target.number
         let withIntro: Bool
         let initialLoopVideo: URL?
         switch source {
@@ -408,7 +503,7 @@ final class Show {
             if isBundled { log("时间线放到头，跳回循环开头继续") }
             let start = isBundled ? self.loopStart : .zero
             self.player.seek(to: start, toleranceBefore: .zero, toleranceAfter: .zero)
-            self.follow(startPlayback: true)
+            self.refreshTracking(startPlayback: true)
         }
         loopFailureObserver = NotificationCenter.default.addObserver(
             forName: .AVPlayerItemFailedToPlayToEndTime, object: nil, queue: .main) { [weak self] note in
@@ -435,7 +530,7 @@ final class Show {
                 self.inLoopAudio = true
                 if !self.playConfiguredLoopVideo() {
                     self.rampVolume(to: 0, over: 1.5)
-                    self.follow()
+                    self.refreshTracking()
                 }
             }
         } else {
@@ -455,7 +550,7 @@ final class Show {
         if !withIntro, let url = initialLoopVideo ?? config.availableLoopVideoURL {
             playLoopVideo(at: url)
         } else {
-            follow(startPlayback: true)
+            refreshTracking(startPlayback: true)
         }
         log(withIntro ? "开始播放开屏动画，\(targetName) 窗口 \(target.number) \(target.cocoaFrame)"
                       : "直接开启循环背景，\(targetName) 窗口 \(target.number)")
@@ -466,23 +561,55 @@ final class Show {
             }
         }
 
-        tick = Timer.scheduledTimer(withTimeInterval: 1.0 / 60, repeats: true) { [weak self] _ in self?.follow() }
-        RunLoop.main.add(tick!, forMode: .common)   // 拖动菜单、窗口时也继续跟随
-        activateObs = NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] n in
-            let app = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
-            // 别的 App 到前台：它的窗口可能马上盖到 ChatGPT 上，窗口列表要晚几十毫秒才反映出来，先立刻降回普通层级，免得浮层压在它上面
-            if let self, let app, app.processIdentifier != self.pid, app.processIdentifier != getpid() {
-                self.lastOtherActivation = Date()
-                if self.overlay.isVisible && self.overlay.level != .normal {
-                    for w in [self.overlay, self.subWin, self.skipWin] { w.level = .normal }
-                    if self.lastTarget >= 0 { self.overlay.order(.above, relativeTo: self.lastTarget) }
-                }
-            }
-            self?.follow()
-        }
+        observeTrackingEvents()
     }
-    var lastOtherActivation = Date.distantPast
+
+    private var lastOtherActivation = Date.distantPast
+
+    private func observeTrackingEvents() {
+        mouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .leftMouseUp]) { [weak self] event in
+            guard let self, self.phase != .done else { return }
+            let now = ProcessInfo.processInfo.systemUptime
+            if event.type == .leftMouseDown {
+                guard self.overlay.isVisible, self.overlay.isOnActiveSpace,
+                      self.lastFrame.insetBy(dx: -8, dy: -8).contains(NSEvent.mouseLocation) else { return }
+            } else {
+                guard now <= self.dragTrackingUntil else { return }
+            }
+            self.dragTrackingUntil = now + Self.dragReleaseGrace
+            self.refreshTracking()
+        }
+        let workspace = NSWorkspace.shared.notificationCenter
+        workspaceObservers.append(workspace.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] n in
+            guard let self else { return }
+            let app = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            // 激活通知可能早于窗口列表更新，短暂保持普通层级，按最新快照排序。
+            if let app, app.processIdentifier != self.pid {
+                self.lastOtherActivation = Date()
+            }
+            self.refreshTracking()
+        })
+        workspaceObservers.append(workspace.addObserver(
+            forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.refreshTracking()
+        })
+    }
+
+    private func refreshTracking(startPlayback: Bool = false) {
+        guard phase != .done, phase != .ending || overlay.isVisible else { return }
+        let interval = follow(startPlayback: startPlayback)
+        guard phase != .done else { return }
+        if let tick, tick.isValid, tick.timeInterval == interval { return }
+        tick?.invalidate()
+        let timer = Timer(timeInterval: interval, repeats: true) { [weak self] timer in
+            guard let self else { timer.invalidate(); return }
+            self.refreshTracking()
+        }
+        timer.tolerance = interval >= Self.idleTrackingInterval ? interval / 10 : 0
+        tick = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
 
     func place(_ t: TargetWindow) {
         if t.cocoaFrame != lastFrame {
@@ -494,62 +621,190 @@ final class Show {
         }
     }
 
-    /// 跟着 ChatGPT 窗口移动/缩放，并保持正好压在它上面（不会盖到别的 App 的窗口）
-    private func follow(startPlayback: Bool = false) {
-        guard phase != .done, phase != .ending || overlay.isVisible else { return }
-        guard let t = findTargetWindow(pid: pid) else {
-            updatePlayback(for: loopBehavior(isFocused: false), start: startPlayback)
-            if overlay.isVisible { overlay.orderOut(nil) }
-            sysAnim = true; stableSince = Date()   // 再出现时多半是从 Dock 还原的动画，等停稳再露面
-            if NSRunningApplication(processIdentifier: pid) == nil { finish(fast: true) }
-            return
+    /// 跟随目标窗口并返回下一次检查的间隔。
+    private func follow(startPlayback: Bool) -> TimeInterval {
+        guard let t = findTargetWindow(pid: pid, preferred: lastTarget, overlayNumber: overlay.windowNumber) else {
+            return followOffscreen(startPlayback: startPlayback)
         }
-        // 位置大小变了、鼠标却没按着 = 系统在做动画（最小化、还原、缩放、分屏）。
-        // 最小化的神灯效果会把窗口拧成漏斗形，矩形视频怎么跟都对不上，干脆先藏起来；
-        // 用户自己拖动、拉伸窗口时鼠标是按着的，照常跟随
-        let mouseDown = NSEvent.pressedMouseButtons & 1 != 0
-        if t.cocoaFrame != lastFrame {
-            if !mouseDown && !sysAnim && overlay.isVisible { log("窗口在做系统动画，浮层先藏起来"); sysAnim = true }
-            if sysAnim { stableSince = Date(); lastFrame = t.cocoaFrame }
-        }
-        if sysAnim {
-            if overlay.isVisible { overlay.orderOut(nil) }
-            if Date().timeIntervalSince(stableSince) < 0.18 {
-                updatePlayback(for: loopBehavior(isFocused: false), start: startPlayback)
-                return   // 停稳 0.18 秒再回来
-            }
-            sysAnim = false
-            lastFrame = .zero   // 让 place 一定按最新位置重设一次
-            log("窗口停稳，浮层回来")
-        }
-        presentOverlay(for: t, startPlayback: startPlayback)
-    }
-
-    private func presentOverlay(for t: TargetWindow, startPlayback: Bool) {
-        let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1
-        let behavior = loopBehavior(isFocused: frontPID == pid)
+        let focused = NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
+        let behavior = loopBehavior(isFocused: focused)
         if behavior == .pauseAndHide {
             updatePlayback(for: behavior, start: startPlayback)
             if overlay.isVisible { overlay.orderOut(nil) }
-            return
+            resetSpaceTracking()
+            dialogOrdering = nil
+            return t.fullyCovered ? Self.coveredTrackingInterval : Self.idleTrackingInterval
         }
-        place(t)
-        if overlay.isVisible && !overlay.isOnActiveSpace { overlay.orderOut(nil) }   // 目标窗口被挪到别的桌面：重新显示一次，浮层才会跟过去
-        // ChatGPT 窗口没被别的 App 压着（不管 ChatGPT 在不在前台）：浮层放到浮动层级，点 ChatGPT 时它把自己窗口提上来也盖不过浮层
-        //   （以前只在 ChatGPT 在前台时才升，别的 App 最小化后再点 ChatGPT，ChatGPT 会先盖过浮层一两帧，看着就是闪黑）
-        // 被别的 App 压着：降回普通层级，紧贴在 ChatGPT 窗口上方，不会盖住别的 App（这种情况点 ChatGPT 仍可能轻微闪一下：ChatGPT 提窗口比外部程序快，抢不过）
-        // 别的 App 刚到前台的 0.3 秒内先不升（它的窗口可能正要盖上来，窗口列表还没反映）；ChatGPT 自己在前台不受限
-        let otherJustActivated = frontPID != pid && Date().timeIntervalSince(lastOtherActivation) < 0.3
-        let level: NSWindow.Level = !t.coveredByOtherApp && !otherJustActivated ? .floating : .normal
-        // 先把层级定好再显示，直接排到最终位置，不经过「先到最前面、再退回 ChatGPT 上方」的中间状态
-        if overlay.level != level {
-            for w in [overlay, subWin, skipWin] { w.level = level }
+
+        let now = ProcessInfo.processInfo.systemUptime
+        let frameChanged = t.number == lastTarget && t.cocoaFrame != lastFrame
+        if NSEvent.pressedMouseButtons & 1 != 0 && (frameChanged || now <= dragTrackingUntil) {
+            dragTrackingUntil = now + Self.dragReleaseGrace
         }
-        let wasVisible = overlay.isVisible
-        if level == .normal { overlay.order(.above, relativeTo: t.number) }
-        else if !wasVisible { overlay.orderFront(nil) }
+        let dragging = now <= dragTrackingUntil
+        if followsSpace(t, frameChanged: frameChanged, dragging: dragging, now: now) {
+            followSpaceSlide(t, behavior: behavior, startPlayback: startPlayback)
+            return Self.idleTrackingInterval
+        }
+        let returnedWithOverlay = spaceState != .stable && t.number == lastTarget
+            && t.overlayFrame.map { framesMatch($0, t.cocoaFrame) } == true
+        resetSpaceTracking()
+        if waitForWindowAnimation(t, frameChanged: frameChanged, dragging: dragging, returnedWithOverlay: returnedWithOverlay) {
+            updatePlayback(for: loopBehavior(isFocused: false), start: startPlayback)
+            return Self.idleTrackingInterval
+        }
         if t.number != lastTarget { lastTarget = t.number; log("跟随窗口 \(t.number)") }
+        let interval = presentOverlay(for: t, focused: focused, returnedWithOverlay: returnedWithOverlay, startPlayback: startPlayback)
+        guard dragging, interval == Self.idleTrackingInterval, overlay.isVisible else { return interval }
+        let refreshRate = overlay.screen?.maximumFramesPerSecond ?? 60
+        return 1.0 / Double(min(120, max(60, refreshRate)))
+    }
+
+    private func followOffscreen(startPlayback: Bool) -> TimeInterval {
+        let behavior = loopBehavior(isFocused: false)
+        updatePlayback(for: behavior, start: startPlayback)
+        let targetRunning = NSRunningApplication(processIdentifier: pid) != nil
+        let onActiveSpace = overlay.isOnActiveSpace
+        let returnedWithoutTarget = spaceState == .away && onActiveSpace && overlay.occlusionState.contains(.visible)
+        if targetRunning && behavior != .pauseAndHide && overlay.isVisible && !returnedWithoutTarget
+            && (spaceState != .stable || !onActiveSpace) {
+            if spaceState != .away { log("浮层留在目标窗口所在的桌面") }
+            spaceState = .away
+            overlayMissingSince = nil
+            setOverlayLevel(lastCovered ? .normal : .floating)
+        } else {
+            if overlay.isVisible { overlay.orderOut(nil) }
+            resetSpaceTracking()
+            sysAnim = true
+            stableSince = Date()
+            dialogOrdering = nil
+            if !targetRunning { finish(fast: true) }
+        }
+        return Self.idleTrackingInterval
+    }
+
+    private func followsSpace(_ target: TargetWindow, frameChanged: Bool, dragging: Bool, now: TimeInterval) -> Bool {
+        guard target.number == lastTarget, !dragging, !sysAnim, overlay.isVisible,
+              sizesMatch(target.cocoaFrame, lastFrame) else {
+            overlayMissingSince = nil
+            return false
+        }
+        if let frame = target.overlayFrame {
+            overlayMissingSince = nil
+            return frameChanged && !framesMatch(frame, lastFrame) && framesMatch(frame, target.cocoaFrame)
+        }
+        // 滑出去时浮层可能先从窗口列表消失。限时等待同一扇主窗口，便于真正挪窗时重新定位。
+        guard frameChanged || spaceState != .stable else {
+            overlayMissingSince = nil
+            return false
+        }
+        let missingSince = overlayMissingSince ?? now
+        overlayMissingSince = missingSince
+        return now - missingSince < Self.spaceSnapshotGrace
+    }
+
+    private func followSpaceSlide(_ target: TargetWindow, behavior: InactiveLoopBehavior, startPlayback: Bool) {
+        if spaceState != .sliding { log("切桌面：浮层跟着目标窗口平移") }
+        spaceState = .sliding
+        lastCovered = lastCovered || target.covered
+        // 滑动中重新排序会把浮层带到当前桌面。无法确认对话框在上方时，暂时隐藏浮层。
+        if target.covered && (overlay.level != .normal || target.overlayNeedsOrdering) {
+            overlay.orderOut(nil)
+            resetSpaceTracking()
+            sysAnim = true
+            stableSince = Date()
+            lastFrame = target.cocoaFrame
+            updatePlayback(for: loopBehavior(isFocused: false), start: startPlayback)
+        } else {
+            setOverlayLevel(lastCovered ? .normal : .floating)
+            updatePlayback(for: behavior, start: startPlayback)
+        }
+    }
+
+    private func framesMatch(_ a: NSRect, _ b: NSRect) -> Bool {
+        abs(a.minX - b.minX) < 1 && abs(a.minY - b.minY) < 1 && sizesMatch(a, b)
+    }
+
+    private func sizesMatch(_ a: NSRect, _ b: NSRect) -> Bool {
+        abs(a.width - b.width) < 1 && abs(a.height - b.height) < 1
+    }
+
+    private func resetSpaceTracking() {
+        spaceState = .stable
+        overlayMissingSince = nil
+    }
+
+    private func waitForWindowAnimation(_ t: TargetWindow, frameChanged: Bool, dragging: Bool, returnedWithOverlay: Bool) -> Bool {
+        if returnedWithOverlay {
+            sysAnim = false
+            lastFrame = t.cocoaFrame
+        } else if t.number != lastTarget {
+            sysAnim = false
+        } else if frameChanged {
+            if !dragging && !sysAnim && overlay.isVisible { log("窗口在做系统动画，浮层先藏起来"); sysAnim = true }
+            if sysAnim { stableSince = Date(); lastFrame = t.cocoaFrame }
+        }
+        guard sysAnim else { return false }
+        if overlay.isVisible { overlay.orderOut(nil) }
+        if Date().timeIntervalSince(stableSince) < 0.18 { return true }
+        sysAnim = false
+        lastFrame = .zero   // 用最新位置重新贴合窗口
+        log("窗口停稳，浮层回来")
+        return false
+    }
+
+    private func presentOverlay(for t: TargetWindow, focused: Bool, returnedWithOverlay: Bool, startPlayback: Bool) -> TimeInterval {
+        let behavior = loopBehavior(isFocused: focused)
+        let interval = t.fullyCovered ? Self.coveredTrackingInterval : Self.idleTrackingInterval
+        lastCovered = t.covered
+        place(t)
+        if overlay.isVisible && !returnedWithOverlay && !overlay.isOnActiveSpace { overlay.orderOut(nil) }
+        if let dialog = t.dialog {
+            let orderingInterval = placeBelowDialog(dialog, for: t)
+            updatePlayback(for: behavior, start: startPlayback)
+            return orderingInterval
+        }
+        dialogOrdering = nil
+        let otherJustActivated = !focused && Date().timeIntervalSince(lastOtherActivation) < 0.3
+        let level: NSWindow.Level = t.covered || otherJustActivated ? .normal : .floating
+        let changedLevel = overlay.level != level
+        setOverlayLevel(level)
+        if level == .normal {
+            if changedLevel || !overlay.isVisible || t.overlayNeedsOrdering { overlay.order(.above, relativeTo: t.number) }
+        } else if !overlay.isVisible { overlay.orderFront(nil) }
         updatePlayback(for: overlay.isVisible ? behavior : loopBehavior(isFocused: false), start: startPlayback)
+        return interval
+    }
+
+    private func placeBelowDialog(_ dialog: TargetWindow.Dialog, for target: TargetWindow) -> TimeInterval {
+        if overlay.level == .normal && overlay.isVisible && !target.overlayNeedsOrdering {
+            dialogOrdering = nil
+            return Self.idleTrackingInterval
+        }
+        let previous = dialogOrdering
+        var ordering = previous.flatMap { $0.target == target.number && $0.dialog == dialog ? $0 : nil }
+            ?? DialogOrdering(target: target.number, dialog: dialog)
+        let now = ProcessInfo.processInfo.systemUptime
+        if let lastAttempt = ordering.lastAttempt {
+            let delay = target.overlayAboveTarget ? 0.05 : 0.25
+            if now - lastAttempt < delay { return 1.0 / 60 }
+        }
+        // 部分 sheet 与主窗口属于同一组，无法把外部浮层插到中间。失败后等对话框关闭再显示。
+        guard ordering.attempts < 2 else {
+            if overlay.isVisible { overlay.orderOut(nil) }
+            return Self.idleTrackingInterval
+        }
+        ordering.attempts += 1
+        ordering.lastAttempt = now
+        dialogOrdering = ordering
+        setOverlayLevel(.normal)
+        overlay.order(.below, relativeTo: dialog.anchor)
+        return 1.0 / 60
+    }
+
+    private func setOverlayLevel(_ level: NSWindow.Level) {
+        guard overlay.level != level else { return }
+        for window in [overlay, subWin, skipWin] { window.level = level }
     }
 
     private func loopBehavior(isFocused: Bool) -> InactiveLoopBehavior {
@@ -631,7 +886,7 @@ final class Show {
         rampTimer?.invalidate()
         player.volume = 0
         player.replaceCurrentItem(with: custom)
-        follow(startPlayback: true)
+        refreshTracking(startPlayback: true)
     }
 
     private func fallBackFromLoopVideo(_ failed: AVPlayerItem) {
@@ -653,7 +908,7 @@ final class Show {
             guard completed else { return }
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.phase == .revealed, self.player.currentItem === self.bundledItem else { return }
-                self.follow(startPlayback: true)
+                self.refreshTracking(startPlayback: true)
             }
         }
     }
@@ -703,7 +958,7 @@ final class Show {
             ctx.duration = quick ? 0.9 : config.fadeDurationSeconds
             overlay.animator().alphaValue = config.residualAlpha
         }
-        follow()
+        refreshTracking()
         // 开屏音效（冲击声、闪光）照常放完，等进入循环文件再换音量
     }
 
@@ -714,7 +969,7 @@ final class Show {
         if phase == .revealed { overlay.alphaValue = c.residualAlpha }
         rampTimer?.invalidate()
         player.volume = inLoopAudio ? 0 : Float(c.introVolume)
-        follow()
+        refreshTracking()
     }
 
     func rampVolume(to target: Float, over seconds: Double, then: (() -> Void)? = nil) {
@@ -753,7 +1008,10 @@ final class Show {
         if let o = endObserver { NotificationCenter.default.removeObserver(o) }
         if let o = loopFailureObserver { NotificationCenter.default.removeObserver(o) }
         loopStatusObserver = nil
-        if let o = activateObs { NSWorkspace.shared.notificationCenter.removeObserver(o) }
+        workspaceObservers.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
+        workspaceObservers.removeAll()
+        if let mouseMonitor { NSEvent.removeMonitor(mouseMonitor) }
+        mouseMonitor = nil
         player.pause(); player.replaceCurrentItem(with: nil)
         overlay.removeChildWindow(skipWin); overlay.removeChildWindow(subWin)
         skipWin.orderOut(nil); subWin.orderOut(nil); overlay.orderOut(nil)
