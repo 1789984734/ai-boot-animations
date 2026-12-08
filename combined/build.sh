@@ -19,7 +19,8 @@ done
 lipo -create "$stage/arm64" "$stage/x86_64" -output "$app/Contents/MacOS/$name"
 
 cp ../LICENSE "$resources/"
-tar -czf "$resources/$name-source.tar.gz" -C .. \
+tar --format ustar --uid 0 --gid 0 --uname root --gname root --no-mac-metadata \
+  -czf "$resources/$name-source.tar.gz" -C .. \
   LICENSE combined/Sources combined/build.sh combined/README.txt macos/AnimationPlayback.swift \
   workshop/SteamWorkshop.swift workshop/SteamWorkshopSheet.swift workshop/build-helper.sh workshop/depot-downloader.patch
 
@@ -32,7 +33,7 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
   <key>CFBundleName</key><string>Codex 与 Antigravity 动画</string>
   <key>CFBundleExecutable</key><string>CodexAntigravityBootAnimation</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>1.0.1</string>
+  <key>CFBundleShortVersionString</key><string>1.0.2</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>LSUIElement</key><true/>
 </dict>

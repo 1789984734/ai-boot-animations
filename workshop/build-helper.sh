@@ -55,7 +55,8 @@ build_payload() {
   print -r -- "$depot_sha  $archive" | shasum -a 256 -c
   tar -xzf "$archive" -C "$source_dir" --strip-components 1
   (cd "$source_dir" && patch -s -p1 < "$workshop_dir/depot-downloader.patch")
-  tar -czf "$stage/payload/DepotDownloader-source.tar.gz" -C "$stage" DepotDownloader
+  tar --format ustar --uid 0 --gid 0 --uname root --gname root --no-mac-metadata \
+    -czf "$stage/payload/DepotDownloader-source.tar.gz" -C "$stage" DepotDownloader
   cp "$source_dir/LICENSE" "$stage/payload/DepotDownloader-LICENSE"
   for platform in arm64 x64; do
     (
@@ -63,7 +64,7 @@ build_payload() {
       DOTNET_CLI_HOME="$cache/dotnet-cli" NUGET_PACKAGES="$cache/nuget" DOTNET_NOLOGO=1 \
         "$dotnet_bin" publish DepotDownloader/DepotDownloader.csproj --disable-build-servers \
         -c Release -r "osx-$platform" --self-contained -p:PublishSingleFile=true \
-        -p:EnableCompressionInSingleFile=true -p:DebugType=embedded -o "$stage/$platform"
+        -p:EnableCompressionInSingleFile=true -p:DebugType=none -p:DebugSymbols=false -o "$stage/$platform"
     )
     cp "$stage/$platform/DepotDownloader" "$stage/payload/SteamWorkshop-$platform"
   done

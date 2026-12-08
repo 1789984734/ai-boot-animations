@@ -99,6 +99,14 @@ final class CombinedSettingsWindow: NSWindowController {
         }
         content.setCustomSpacing(16, after: profile)
         content.setCustomSpacing(18, after: sources)
+        if let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
+           !version.isEmpty {
+            let versionLabel = NSTextField(labelWithString: "版本 \(version)")
+            versionLabel.font = NSFont.systemFont(ofSize: NSFont.smallSystemFontSize)
+            versionLabel.textColor = .secondaryLabelColor
+            versionLabel.isSelectable = true
+            content.addArrangedSubview(versionLabel)
+        }
         window?.contentView = content
     }
 
