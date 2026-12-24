@@ -89,7 +89,7 @@ final class DownloadedWallpaperStills {
     }
 
     private func makeImage(for request: Request) async -> NSImage? {
-        let asset = AVURLAsset(url: request.wallpaper.url)
+        guard let asset = LocalMP4(request.wallpaper.url)?.asset else { return nil }
         let duration = (try? await asset.load(.duration))?.seconds ?? 0
         guard !Task.isCancelled else { return nil }
 

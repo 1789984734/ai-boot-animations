@@ -29,6 +29,8 @@ final class SteamWorkshopSheet: NSWindowController {
     private let applyVideo: (URL) -> Bool
     private let link = NSTextField(string: "")
     private let mode = NSPopUpButton()
+    private static let temporaryLoginKey = "SteamWorkshopTemporaryLogin"
+    private let temporaryLogin = NSButton(checkboxWithTitle: "不保存 Steam 登录", target: nil, action: nil)
     private let account = NSTextField(string: "")
     private let password = NSSecureTextField()
     private let code = NSSecureTextField()
@@ -78,6 +80,8 @@ final class SteamWorkshopSheet: NSWindowController {
         code.widthAnchor.constraint(equalToConstant: 210).isActive = true
         status.preferredMaxLayoutWidth = 394
         status.textColor = .secondaryLabelColor
+        temporaryLogin.state = UserDefaults.standard.bool(forKey: Self.temporaryLoginKey) ? .on : .off
+        temporaryLogin.toolTip = "启用后不使用或保存登录会话。钥匙串中已有的登录会保留。"
         spinner.style = .spinning
         spinner.controlSize = .small
         spinner.isDisplayedWhenStopped = false
@@ -96,7 +100,7 @@ final class SteamWorkshopSheet: NSWindowController {
         stack.spacing = 10
         stack.detachesHiddenViews = true
         stack.edgeInsets = NSEdgeInsets(top: 18, left: 20, bottom: 18, right: 20)
-        for view in [linkRow, mode, credentials, feedback, qrBox, approval, codePrompt, actions] {
+        for view in [linkRow, mode, temporaryLogin, credentials, feedback, qrBox, approval, codePrompt, actions] {
             stack.addArrangedSubview(view)
         }
         window?.contentView = stack
@@ -111,6 +115,7 @@ final class SteamWorkshopSheet: NSWindowController {
 
     private func bindActions() {
         let actions: [(NSControl, Selector)] = [
+            (temporaryLogin, #selector(loginPreferenceChanged)),
             (mode, #selector(modeChanged)), (pasteButton, #selector(pasteLink)),
             (startButton, #selector(startImport)), (closeButton, #selector(closeSheet)),
             (forgetButton, #selector(forgetSession)), (approveButton, #selector(approveOnPhone)),
@@ -138,8 +143,19 @@ final class SteamWorkshopSheet: NSWindowController {
         qrBox.contentView = qrView
     }
 
+    @objc private func loginPreferenceChanged() {
+        UserDefaults.standard.set(temporaryLogin.state == .on, forKey: Self.temporaryLoginKey)
+        status.stringValue = temporaryLogin.state == .on ? "将临时登录，跳过已有会话。取消勾选可恢复使用。" : ""
+        let keepCredentials = mode.selectedTag() == LoginMode.credentials.rawValue
+        reloadSession()
+        if keepCredentials {
+            mode.selectItem(withTag: LoginMode.credentials.rawValue)
+            refresh()
+        }
+    }
+
     private func reloadSession() {
-        do { saved = try importer.keychain.load() }
+        do { saved = temporaryLogin.state == .on ? nil : try importer.keychain.load() }
         catch {
             saved = nil
             status.stringValue = "无法读取已保存的 Steam 登录。可重新登录。"
@@ -162,6 +178,7 @@ final class SteamWorkshopSheet: NSWindowController {
         link.isEnabled = !running
         pasteButton.isEnabled = !running
         mode.isEnabled = !running
+        temporaryLogin.isEnabled = !running
         startButton.isEnabled = !running
         forgetButton.isHidden = saved == nil
         forgetButton.isEnabled = !running
@@ -217,13 +234,14 @@ final class SteamWorkshopSheet: NSWindowController {
     private func performImport(_ text: String, login: SteamWorkshopLogin) async {
         defer { job = nil; hideAuthentication(); refresh() }
         do {
-            let result = try await importer.importVideo(link: text, login: login, progress: onProgress)
+            let remember = temporaryLogin.state == .off
+            let result = try await importer.importVideo(link: text, login: login, remember: remember, progress: onProgress)
             try Task.checkCancellation()
             guard applyVideo(result.video) else {
                 show("MP4 已下载，但无法保存循环背景设置。")
                 return
             }
-            if result.savedSession {
+            if !remember || result.savedSession {
                 dismiss()
             } else {
                 closeButton.title = "完成"

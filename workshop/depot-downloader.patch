@@ -13,11 +13,14 @@
 -        static readonly IsolatedStorageFile IsolatedStorage = IsolatedStorageFile.GetUserStoreForAssembly();
 @@ -52 +50 @@
 -            if (IsolatedStorage.FileExists(filename))
-+            if (File.Exists(filename))
++            if (ContentDownloader.Config.RememberPassword && File.Exists(filename))
 @@ -56 +54 @@
 -                    using var fs = IsolatedStorage.OpenFile(filename, FileMode.Open, FileAccess.Read);
 +                    using var fs = File.Open(filename, FileMode.Open, FileAccess.Read);
-@@ -81 +79 @@
+@@ -75,0 +74,2 @@
++            if (!ContentDownloader.Config.RememberPassword) return;
++
+@@ -81 +81 @@
 -                using var fs = IsolatedStorage.OpenFile(Instance.FileName, FileMode.Create, FileAccess.Write);
 +                using var fs = File.Open(Instance.FileName, FileMode.Create, FileAccess.Write);
 --- a/DepotDownloader/DepotDownloader.csproj
@@ -29,26 +32,91 @@
 -    <PackageReference Include="QRCoder" Version="1.6.0" />
 --- a/DepotDownloader/ContentDownloader.cs
 +++ b/DepotDownloader/ContentDownloader.cs
-@@ -87,0 +88,7 @@
-+            if (string.IsNullOrEmpty(filename) || filename.Any(char.IsControl))
+@@ -87,0 +88,4 @@
++            filename = filename?.Replace('\\', '/');
++            if (!WorkshopPolicy.IsEligible(filename))
 +                return false;
 +
-+            filename = filename.Replace('\\', '/');
-+            if (filename.Split('/').Any(part => part.Length == 0 || part is "." or ".."))
-+                return false;
-+
-@@ -90,2 +96,0 @@
--
+@@ -91,2 +94,0 @@
 -            filename = filename.Replace('\\', '/');
-@@ -380,0 +386,3 @@
-+            if (!TestIsFileIncluded(fileName))
-+                throw new ContentDownloaderException("The workshop file name is not eligible for this import.");
+-
+@@ -342 +344,4 @@
+-            if (!string.IsNullOrEmpty(details?.file_url))
++            if (appId != 431960 || details == null || details.consumer_appid != appId || details.publishedfileid != publishedFileId)
++                throw new ContentDownloaderException(WorkshopPolicy.UnsafeFile);
 +
-@@ -436,0 +445 @@
++            if (!string.IsNullOrEmpty(details.file_url))
+@@ -346 +351 @@
+-            else if (details?.hcontent_file > 0)
++            else if (details.hcontent_file > 0)
+@@ -380,0 +386,4 @@
++            fileName = fileName?.Replace('\\', '/');
++            if (!TestIsFileIncluded(fileName))
++                throw new ContentDownloaderException(WorkshopPolicy.UnsafeFile);
++
+@@ -394,7 +403,2 @@
+-            using (var file = File.OpenWrite(fileStagingPath))
+-            using (var client = HttpClientFactory.CreateHttpClient())
+-            {
+-                Console.WriteLine("Downloading {0}", fileName);
+-                var responseStream = await client.GetStreamAsync(url);
+-                await responseStream.CopyToAsync(file);
+-            }
++            using var client = HttpClientFactory.CreateHttpClient();
++            await WorkshopPolicy.DownloadAsync(client, url, fileName, fileStagingPath);
+@@ -436,0 +441 @@
 +                    Console.WriteLine("WORKSHOP_NO_LICENSE");
+@@ -644,0 +650 @@
++            public readonly WorkshopBudget Budget = new();
+@@ -751,0 +758 @@
++                    var attempts = 0;
+@@ -806,0 +814 @@
++                        catch (ContentDownloaderException) { throw; }
+@@ -848 +856 @@
+-                    } while (newManifest == null);
++                    } while (newManifest == null && ++attempts < 6);
+@@ -858,0 +867 @@
++                    if (newManifest.Files.Count > 65536) throw new ContentDownloaderException(WorkshopPolicy.Limit);
+@@ -873 +882,7 @@
+-            var filesAfterExclusions = newManifest.Files.AsParallel().Where(f => TestIsFileIncluded(f.FileName)).ToList();
++            var filesAfterExclusions = new List<DepotManifest.FileData>();
++            foreach (var file in newManifest.Files)
++            {
++                if (file.Flags.HasFlag(EDepotFileFlag.Directory) || !TestIsFileIncluded(file.FileName)) continue;
++                downloadCounter.Budget.Reserve(file);
++                filesAfterExclusions.Add(file);
++            }
+@@ -1133,0 +1149 @@
++                    WorkshopPolicy.Protect(fileFinalPath);
+@@ -1160,9 +1176 @@
+-            var fileIsExecutable = file.Flags.HasFlag(EDepotFileFlag.Executable);
+-            if (fileIsExecutable && (!fileDidExist || oldManifestFile == null || !oldManifestFile.Flags.HasFlag(EDepotFileFlag.Executable)))
+-            {
+-                PlatformUtilities.SetExecutable(fileFinalPath, true);
+-            }
+-            else if (!fileIsExecutable && oldManifestFile != null && oldManifestFile.Flags.HasFlag(EDepotFileFlag.Executable))
+-            {
+-                PlatformUtilities.SetExecutable(fileFinalPath, false);
+-            }
++            WorkshopPolicy.Protect(fileFinalPath);
+@@ -1197,0 +1206 @@
++            var attempts = 0;
+@@ -1233,0 +1243 @@
++                    catch (ContentDownloaderException) { throw; }
+@@ -1272 +1282 @@
+-                } while (written == 0);
++                } while (written == 0 && ++attempts < 6);
+@@ -1274 +1284 @@
+-                if (written == 0)
++                if (written != chunk.UncompressedLength)
 --- a/DepotDownloader/Program.cs
 +++ b/DepotDownloader/Program.cs
-@@ -360 +360 @@
+@@ -41,2 +40,0 @@
+-            AccountSettingsStore.LoadFromFile("account.config");
+-
+@@ -69,0 +68 @@
++            AccountSettingsStore.LoadFromFile("account.config");
+@@ -360 +359 @@
 -                        Console.Write("Enter account password for \"{0}\": ", username);
 +                        Console.WriteLine("WORKSHOP_PASSWORD");
 --- a/DepotDownloader/Steam3Session.cs
@@ -59,22 +127,46 @@
 +                            Console.WriteLine("WORKSHOP_AUTH_FAILED");
 @@ -497,0 +498 @@
 +                            Console.WriteLine("WORKSHOP_AUTH_FAILED");
-@@ -537,0 +539 @@
+@@ -515 +516 @@
+-                        if (result.NewGuardData != null)
++                        if (ContentDownloader.Config.RememberPassword)
+@@ -517 +518,4 @@
+-                            AccountSettingsStore.Instance.GuardData[result.AccountName] = result.NewGuardData;
++                            if (result.NewGuardData != null)
++                                AccountSettingsStore.Instance.GuardData[result.AccountName] = result.NewGuardData;
++                            else
++                                AccountSettingsStore.Instance.GuardData.Remove(result.AccountName);
+@@ -519,4 +523,2 @@
+-                            if (ContentDownloader.Config.UseQrCode)
+-                            {
+-                                Console.WriteLine($"Success! Next time you can login with -username {result.AccountName} -remember-password instead of -qr.");
+-                            }
++                            AccountSettingsStore.Instance.LoginTokens[result.AccountName] = result.RefreshToken;
++                            AccountSettingsStore.Save();
+@@ -524,7 +525,0 @@
+-                        else
+-                        {
+-                            AccountSettingsStore.Instance.GuardData.Remove(result.AccountName);
+-                        }
+-
+-                        AccountSettingsStore.Instance.LoginTokens[result.AccountName] = result.RefreshToken;
+-                        AccountSettingsStore.Save();
+@@ -537,0 +533 @@
 +                        Console.WriteLine("WORKSHOP_AUTH_FAILED");
-@@ -615 +617 @@
+@@ -615 +611 @@
 -                        Console.Write("Please enter your 2 factor auth code from your authenticator app: ");
 +                        Console.WriteLine("WORKSHOP_CODE app");
-@@ -625 +627 @@
+@@ -625 +621 @@
 -                    Console.WriteLine($"Access token was rejected ({loggedOn.Result}).");
 +                    Console.WriteLine("WORKSHOP_SESSION_EXPIRED");
-@@ -633 +635 @@
+@@ -633 +629 @@
 -                        Console.Write("Please enter the authentication code sent to your email address: ");
 +                        Console.WriteLine("WORKSHOP_CODE email");
-@@ -662,0 +665 @@
+@@ -662,0 +659 @@
 +                Console.WriteLine("WORKSHOP_AUTH_FAILED");
-@@ -672,0 +676 @@
+@@ -672,0 +670 @@
 +            if (logonDetails.Username != null) Console.WriteLine("WORKSHOP_SIGNED_IN " + logonDetails.Username);
-@@ -705,12 +709 @@
+@@ -705,12 +703 @@
 -            // Encode the link as a QR code
 -            using var qrGenerator = new QRCodeGenerator();
 -            var qrCodeData = qrGenerator.CreateQrCode(challengeUrl, QRCodeGenerator.ECCLevel.L);
@@ -96,19 +188,14 @@
 -    // This is practically copied from https://github.com/SteamRE/SteamKit/blob/master/SteamKit2/SteamKit2/Steam/Authentication/UserConsoleAuthenticator.cs
 @@ -13 +12,0 @@
 -        /// <inheritdoc />
-@@ -14,0 +14,6 @@
-+            => ReadCodeAsync("app", previousCodeWasIncorrect);
-+
-+        public Task<string> GetEmailCodeAsync(string email, bool previousCodeWasIncorrect)
-+            => ReadCodeAsync("email", previousCodeWasIncorrect);
-+
-+        public async Task<bool> AcceptDeviceConfirmationAsync()
-@@ -16,20 +21,2 @@
+@@ -15,5 +14 @@
+-        {
 -            if (previousCodeWasIncorrect)
 -            {
 -                Console.Error.WriteLine("The previous 2-factor auth code you have provided is incorrect.");
 -            }
--
++            => ReadCodeAsync("app", previousCodeWasIncorrect);
+@@ -21,18 +15,0 @@
 -            string code;
 -
 -            do
@@ -124,18 +211,17 @@
 -            while (string.IsNullOrEmpty(code));
 -
 -            return Task.FromResult(code!);
-+            Console.WriteLine("WORKSHOP_APPROVAL");
-+            return await Console.In.ReadLineAsync() != "code";
-@@ -38,2 +25 @@
+-        }
+-
 -        /// <inheritdoc />
--        public Task<string> GetEmailCodeAsync(string email, bool previousCodeWasIncorrect)
-+        private static async Task<string> ReadCodeAsync(string source, bool previousCodeWasIncorrect)
-@@ -41,33 +27,2 @@
+@@ -40,5 +17 @@
+-        {
 -            if (previousCodeWasIncorrect)
 -            {
 -                Console.Error.WriteLine("The previous 2-factor auth code you have provided is incorrect.");
 -            }
--
++            => ReadCodeAsync("email", previousCodeWasIncorrect);
+@@ -46,15 +19,4 @@
 -            string code;
 -
 -            do
@@ -151,11 +237,15 @@
 -            while (string.IsNullOrEmpty(code));
 -
 -            return Task.FromResult(code!);
--        }
--
++        public async Task<bool> AcceptDeviceConfirmationAsync()
++        {
++            Console.WriteLine("WORKSHOP_APPROVAL");
++            return await Console.In.ReadLineAsync() != "code";
+@@ -63,2 +25 @@
 -        /// <inheritdoc />
 -        public Task<bool> AcceptDeviceConfirmationAsync()
--        {
++        private static async Task<string> ReadCodeAsync(string source, bool previousCodeWasIncorrect)
+@@ -66,8 +27,2 @@
 -            if (ContentDownloader.Config.SkipAppConfirmation)
 -            {
 -                return Task.FromResult(false);
@@ -166,3 +256,24 @@
 -            return Task.FromResult(true);
 +            Console.WriteLine($"WORKSHOP_CODE {source}{(previousCodeWasIncorrect ? " retry" : "")}");
 +            return await Console.In.ReadLineAsync() ?? throw new EndOfStreamException();
+--- a/DepotDownloader/CDNClientPool.cs
++++ b/DepotDownloader/CDNClientPool.cs
+@@ -36,2 +35,0 @@
+-            ProxyServer = servers.Where(x => x.UseAsProxy).FirstOrDefault();
+-
+@@ -38,0 +37 @@
++                .Where(WorkshopPolicy.IsServer)
+@@ -62 +61 @@
+-                throw new Exception("Failed to retrieve any download servers.");
++                throw new ContentDownloaderException(WorkshopPolicy.Blocked);
+--- a/DepotDownloader/HttpClientFactory.cs
++++ b/DepotDownloader/HttpClientFactory.cs
+@@ -19 +19 @@
+-            var client = new HttpClient(new SocketsHttpHandler
++            var client = new HttpClient(new SteamHttpHandler(new SocketsHttpHandler
+@@ -20,0 +21,2 @@
++                AllowAutoRedirect = false,
++                UseCookies = false,
+@@ -22 +24 @@
+-            });
++            }));

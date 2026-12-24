@@ -38,7 +38,7 @@ final class TargetPlayback {
 
     func preview() -> PreviewResult {
         let config = settings()
-        guard let video = config.availableLoopVideoURL else { return .missingVideo }
+        guard let video = config.availableLoopVideoURL.flatMap(LocalMP4.init) else { return .missingVideo }
         let applications = NSRunningApplication.runningApplications(withBundleIdentifier: target.bundleIdentifier)
         for application in applications {
             let pid = application.processIdentifier
@@ -67,7 +67,7 @@ final class TargetPlayback {
         show?.teardown()
     }
 
-    private func start(pid: pid_t, window: TargetWindow, config: Config, video: URL) {
+    private func start(pid: pid_t, window: TargetWindow, config: Config, video: LocalMP4) {
         cancelPending()
         show?.teardown()
         show = Show(pid: pid, target: window, config: config, source: .loop(video),
@@ -83,7 +83,7 @@ final class TargetPlayback {
         }
         guard let window = findTargetWindow(pid: pid) else { return }
         let config = settings()
-        guard config.loopBackground, let video = config.availableLoopVideoURL else {
+        guard config.loopBackground, let video = config.availableLoopVideoURL.flatMap(LocalMP4.init) else {
             cancelPending()
             return
         }

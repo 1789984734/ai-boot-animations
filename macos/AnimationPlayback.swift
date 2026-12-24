@@ -216,8 +216,7 @@ func findTargetWindow(pid: pid_t, preferred: Int? = nil, overlayNumber: Int? = n
 // MARK: - 把成片 + 循环拼成一整条（约 8 小时），播放器全程只放一个文件，接缝不会卡；放到头再跳回循环开头
 
 func canPlayLoopVideo(_ url: URL) async -> Bool {
-    guard url.pathExtension.lowercased() == "mp4" else { return false }
-    let asset = AVURLAsset(url: url)
+    guard let asset = LocalMP4(url)?.asset else { return false }
     do {
         let (playable, duration) = try await asset.load(.isPlayable, .duration)
         guard playable, duration.seconds.isFinite, duration.seconds > 0 else { return false }
@@ -289,7 +288,7 @@ final class TimelineCache {
 // MARK: - 视图
 
 final class PlayerView: NSView {
-    let playerLayer = AVPlayerLayer()
+    var playerLayer = AVPlayerLayer()
     override init(frame: NSRect) {
         super.init(frame: frame)
         wantsLayer = true
@@ -395,7 +394,7 @@ final class Show {
     enum Phase { case intro, revealed, ending, done }
     enum Source {
         case bundled(Timeline, withIntro: Bool)
-        case loop(URL)
+        case loop(LocalMP4)
     }
 
     private struct DialogOrdering {
@@ -422,7 +421,7 @@ final class Show {
     let subWin: NSWindow
     let subView: SubtitleView
     let playerView: PlayerView
-    let player = AVPlayer()
+    var player = AVPlayer()
     private let bundledItem: AVPlayerItem?
     private let loopStart: CMTime
     let videoOut = AVPlayerItemVideoOutput(pixelBufferAttributes: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA])
@@ -445,6 +444,16 @@ final class Show {
     var endObserver: NSObjectProtocol?
     var loopFailureObserver: NSObjectProtocol?
     var loopStatusObserver: NSKeyValueObservation?
+    // 换循环壁纸时先把新播放器叠在旧画面上，首帧出来后再交接。
+    private var playingLoopURL: URL?
+    private var swapPlayer: AVPlayer?
+    private var swapLayer: AVPlayerLayer?
+    private var swapURL: URL?
+    private var swapReadyObserver: NSKeyValueObservation?
+    private var swapStatusObserver: NSKeyValueObservation?
+    private var swapToken = 0
+    private var swapFading = false
+    private var swapStale = false
     private var lastTarget: Int
     var lastFrame = NSRect.zero
     var sysAnim = false          // 窗口在做系统动画（最小化、还原、缩放、分屏）时浮层先藏起来
@@ -455,16 +464,16 @@ final class Show {
         self.pid = pid; self.config = config; self.onDone = onDone
         lastTarget = target.number
         let withIntro: Bool
-        let initialLoopVideo: URL?
+        let initialLoopVideo: LocalMP4?
         switch source {
         case let .bundled(timeline, playIntro):
             withIntro = playIntro
             initialLoopVideo = nil
             bundledItem = AVPlayerItem(asset: timeline.asset)
             loopStart = timeline.loopStart
-        case let .loop(url):
+        case let .loop(video):
             withIntro = false
-            initialLoopVideo = url
+            initialLoopVideo = video
             bundledItem = nil
             loopStart = .zero
         }
@@ -487,10 +496,7 @@ final class Show {
         btn.onClick = { [weak self] in self?.skipIntro() }
 
         playerView.playerLayer.player = player
-        let shownAt = Date()
-        readyObs = playerView.playerLayer.observe(\.isReadyForDisplay) { l, _ in
-            if l.isReadyForDisplay { DispatchQueue.main.async { log("第一帧出画面，用时 \(Int(Date().timeIntervalSince(shownAt) * 1000))ms") } }
-        }
+        observeReady(for: playerView.playerLayer)
         player.replaceCurrentItem(with: bundledItem)
         player.actionAtItemEnd = .none
 
@@ -547,8 +553,8 @@ final class Show {
             overlay.addChildWindow(subWin, ordered: .above)    // 字幕单独一层，不跟着背景变半透明
             overlay.addChildWindow(skipWin, ordered: .above)   // 「跳过」只用来跳过开屏；循环背景在菜单栏关
         }
-        if !withIntro, let url = initialLoopVideo ?? config.availableLoopVideoURL {
-            playLoopVideo(at: url)
+        if !withIntro, let video = initialLoopVideo ?? config.availableLoopVideoURL.flatMap(LocalMP4.init) {
+            playLoopVideo(video)
         } else {
             refreshTracking(startPlayback: true)
         }
@@ -819,8 +825,10 @@ final class Show {
         pausedForFocus = shouldPause
         if shouldPause {
             player.pause()
+            swapPlayer?.pause()
         } else {
             player.play()
+            swapPlayer?.play()
         }
     }
 
@@ -861,32 +869,197 @@ final class Show {
 
     func updateLoopVideo(_ c: Config) {
         config = c
-        if phase == .revealed && inLoopAudio { _ = playConfiguredLoopVideo() }
+        guard phase == .revealed && inLoopAudio else { return }
+        guard let url = c.availableLoopVideoURL else {
+            cancelSwap()
+            restoreBundledLoop()
+            return
+        }
+        if url == playingLoopURL {
+            cancelSwap()
+            return
+        }
+        startLoopSwap(to: url)
     }
 
     // 自定义视频单独播放，保留它自己的尺寸和旋转信息。
     private func playConfiguredLoopVideo() -> Bool {
-        guard let url = config.availableLoopVideoURL else {
+        guard let video = config.availableLoopVideoURL.flatMap(LocalMP4.init) else {
             restoreBundledLoop()
             return false
         }
-        playLoopVideo(at: url)
+        playLoopVideo(video)
         return true
     }
 
-    private func playLoopVideo(at url: URL) {
-        let custom = AVPlayerItem(url: url)
-        loopStatusObserver = custom.observe(\.status, options: [.initial, .new]) { [weak self] failed, _ in
-            guard failed.status == .failed else { return }
-            DispatchQueue.main.async { [weak self] in self?.fallBackFromLoopVideo(failed) }
-        }
+    private func playLoopVideo(_ video: LocalMP4) {
+        cancelSwap()
+        let custom = AVPlayerItem(asset: video.asset)
+        observeLoopStatus(of: custom)
         if let o = timeObserver { player.removeTimeObserver(o); timeObserver = nil }
         if let o = volObserver { player.removeTimeObserver(o); volObserver = nil }
         hideSubtitles()
         rampTimer?.invalidate()
         player.volume = 0
         player.replaceCurrentItem(with: custom)
+        playingLoopURL = video.asset.url
         refreshTracking(startPlayback: true)
+    }
+
+    /// 新壁纸先用独立播放器准备首帧，避免替换当前项目时出现黑帧。首帧出来后叠化 0.5 秒。
+    private func startLoopSwap(to url: URL) {
+        guard phase == .revealed, inLoopAudio else { return }
+        if url == playingLoopURL {
+            cancelSwap()
+            return
+        }
+        if url == swapURL && !swapStale { return }
+        cancelSwap()
+        guard let video = LocalMP4(url) else {
+            log("新壁纸未通过 MP4 安全检查，继续播放原壁纸")
+            return
+        }
+
+        let nextPlayer = AVPlayer()
+        nextPlayer.automaticallyWaitsToMinimizeStalling = false
+        nextPlayer.actionAtItemEnd = .none
+        nextPlayer.volume = 0
+        let nextItem = AVPlayerItem(asset: video.asset)
+        swapToken += 1
+        let token = swapToken
+        swapStatusObserver = nextItem.observe(\.status, options: [.initial, .new]) { [weak self] item, _ in
+            guard item.status == .failed else { return }
+            DispatchQueue.main.async {
+                guard let self, token == self.swapToken else { return }
+                log("新循环壁纸加载失败：\(item.error?.localizedDescription ?? "未知错误")，继续播放原壁纸")
+                self.cancelSwap()
+            }
+        }
+        nextPlayer.replaceCurrentItem(with: nextItem)
+
+        let nextLayer = AVPlayerLayer(player: nextPlayer)
+        nextLayer.videoGravity = .resizeAspectFill
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        nextLayer.frame = playerView.bounds
+        nextLayer.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
+        nextLayer.opacity = 0
+        playerView.layer!.insertSublayer(nextLayer, above: playerView.playerLayer)
+        CATransaction.commit()
+
+        swapPlayer = nextPlayer
+        swapLayer = nextLayer
+        swapURL = url
+        swapFading = false
+        swapStale = false
+        if !pausedForFocus { nextPlayer.play() }
+        log("切换循环壁纸 → \(url.lastPathComponent)，等待新视频首帧")
+
+        swapReadyObserver = nextLayer.observe(\.isReadyForDisplay, options: [.initial, .new]) { [weak self] layer, _ in
+            guard layer.isReadyForDisplay else { return }
+            DispatchQueue.main.async { [weak self] in
+                self?.fadeInSwap(token, item: nextItem, url: url)
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+            guard let self, token == self.swapToken, !self.swapFading else { return }
+            self.swapStale = true
+            log("新循环壁纸 3 秒还没出画面，继续保留原壁纸")
+        }
+    }
+
+    private func fadeInSwap(_ token: Int, item: AVPlayerItem, url: URL) {
+        guard token == swapToken, !swapFading, let layer = swapLayer, let nextPlayer = swapPlayer,
+              phase == .revealed else { return }
+        swapFading = true
+        swapReadyObserver?.invalidate()
+        swapReadyObserver = nil
+        if pausedForFocus { nextPlayer.pause() }
+        log("新循环壁纸出首帧，0.5 秒叠化")
+        CATransaction.begin()
+        CATransaction.setAnimationDuration(0.5)
+        CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: .easeInEaseOut))
+        CATransaction.setCompletionBlock { [weak self] in
+            self?.completeLoopSwap(token, item: item, url: url)
+        }
+        layer.opacity = 1
+        CATransaction.commit()
+    }
+
+    private func completeLoopSwap(_ token: Int, item: AVPlayerItem, url: URL) {
+        guard token == swapToken, let layer = swapLayer, let nextPlayer = swapPlayer,
+              phase == .revealed else { return }
+        if item.status == .failed {
+            cancelSwap()
+            return
+        }
+
+        let oldPlayer = player
+        let oldLayer = playerView.playerLayer
+        readyObs?.invalidate()
+        swapReadyObserver?.invalidate()
+        swapStatusObserver?.invalidate()
+        swapToken += 1
+        swapPlayer = nil
+        swapLayer = nil
+        swapURL = nil
+        swapFading = false
+        swapStale = false
+
+        player = nextPlayer
+        playerView.playerLayer = layer
+        playingLoopURL = url
+        loopStatusObserver?.invalidate()
+        observeLoopStatus(of: item)
+        observeReady(for: layer)
+        player.volume = 0
+        if pausedForFocus { player.pause() } else { player.play() }
+
+        oldLayer.removeFromSuperlayer()
+        oldLayer.player = nil
+        oldPlayer.pause()
+        oldPlayer.replaceCurrentItem(with: nil)
+        log("循环壁纸已切换为 \(url.lastPathComponent)")
+    }
+
+    private func cancelSwap() {
+        swapToken += 1
+        swapReadyObserver?.invalidate()
+        swapStatusObserver?.invalidate()
+        swapReadyObserver = nil
+        swapStatusObserver = nil
+        let layer = swapLayer
+        let nextPlayer = swapPlayer
+        swapLayer = nil
+        swapPlayer = nil
+        swapURL = nil
+        swapFading = false
+        swapStale = false
+        layer?.removeAllAnimations()
+        layer?.removeFromSuperlayer()
+        layer?.player = nil
+        nextPlayer?.pause()
+        nextPlayer?.replaceCurrentItem(with: nil)
+    }
+
+    private func observeReady(for layer: AVPlayerLayer) {
+        readyObs?.invalidate()
+        let shownAt = Date()
+        readyObs = layer.observe(\.isReadyForDisplay, options: [.new]) { layer, _ in
+            if layer.isReadyForDisplay {
+                DispatchQueue.main.async {
+                    log("第一帧出画面，用时 \(Int(Date().timeIntervalSince(shownAt) * 1000))ms")
+                }
+            }
+        }
+    }
+
+    private func observeLoopStatus(of item: AVPlayerItem) {
+        loopStatusObserver?.invalidate()
+        loopStatusObserver = item.observe(\.status, options: [.initial, .new]) { [weak self] failed, _ in
+            guard failed.status == .failed else { return }
+            DispatchQueue.main.async { [weak self] in self?.fallBackFromLoopVideo(failed) }
+        }
     }
 
     private func fallBackFromLoopVideo(_ failed: AVPlayerItem) {
@@ -896,12 +1069,15 @@ final class Show {
     }
 
     private func restoreBundledLoop() {
+        cancelSwap()
         guard let bundledItem else {
             teardown()
             return
         }
         guard player.currentItem !== bundledItem else { return }
+        loopStatusObserver?.invalidate()
         loopStatusObserver = nil
+        playingLoopURL = nil
         player.pause()
         player.replaceCurrentItem(with: bundledItem)
         player.seek(to: loopStart, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] completed in
@@ -969,6 +1145,7 @@ final class Show {
         if phase == .revealed { overlay.alphaValue = c.residualAlpha }
         rampTimer?.invalidate()
         player.volume = inLoopAudio ? 0 : Float(c.introVolume)
+        swapPlayer?.volume = 0
         refreshTracking()
     }
 
@@ -1001,12 +1178,15 @@ final class Show {
     func teardown() {
         guard phase != .done else { return }
         phase = .done
+        cancelSwap()
         tick?.invalidate(); rampTimer?.invalidate()
         if let o = timeObserver { player.removeTimeObserver(o) }
         if let o = volObserver { player.removeTimeObserver(o) }
         if let o = subObserver { player.removeTimeObserver(o) }
         if let o = endObserver { NotificationCenter.default.removeObserver(o) }
         if let o = loopFailureObserver { NotificationCenter.default.removeObserver(o) }
+        readyObs?.invalidate()
+        readyObs = nil
         loopStatusObserver = nil
         workspaceObservers.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
         workspaceObservers.removeAll()
