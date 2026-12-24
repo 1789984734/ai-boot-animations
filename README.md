@@ -14,6 +14,13 @@
 
 应用采用临时签名，未经 Apple 公证。确认来源后，如果 macOS 提示无法验证开发者，请关闭提示，再到「系统设置 → 隐私与安全性」选择「仍要打开」。[首次打开与旧版迁移说明](combined/README.txt)
 
+<details>
+<summary>为什么 v1.0.3 的下载包有约 67 MB？</summary>
+
+通用包为 Apple 芯片和 Intel Mac 各带了一份 Steam 下载器，每份都包含 .NET 10 运行时和相关依赖。两份下载器压缩后合计约 66.56 MB，占 ZIP 的 98.9%。因此，无需另装 .NET 或 Steam 桌面客户端就能下载壁纸。包里没有内置视频。
+
+</details>
+
 ## 设置循环背景
 
 1. 在设置顶部选「Codex」或「Antigravity」，单独为一个应用选视频。选「两者」可以一次给两个应用设置同一个视频。
@@ -25,17 +32,34 @@
 
 本地 MP4 通过原文件路径播放。如果移动了文件，请重新选择。
 
+### 壁纸叠化切换
+
+循环背景播放时，可以直接选择另一个本地 MP4、导入新作品，或从「已下载壁纸」换一张壁纸。原画面会保留到新视频的首帧就绪，随后在 **0.5 秒** 内平滑过渡到新画面。新视频未通过检查或加载失败时，原壁纸会继续播放。
+
+叠化只在更换壁纸时触发，同一段视频循环到开头时不会叠化。切换期间，Codex 和 Antigravity 各自的失焦设置仍然生效。
+
 ## 从 Steam 创意工坊导入
 
-粘贴 Wallpaper Engine 的视频壁纸作品链接，点「导入并设为背景」。使用已购买 Wallpaper Engine 的 Steam 账号扫码或用账号密码登录，并按提示完成 Steam Guard 验证。可以在 Mac 上直接登录并下载，下载器随应用一起提供。
+粘贴 Wallpaper Engine 的作品链接，点「导入并设为背景」。首次下载时，用已购买 Wallpaper Engine 的 Steam 账号扫码或输入账号密码登录，按提示完成 Steam Guard 验证。Mac 上无需安装 Steam 桌面客户端。
 
-导入的作品需包含可播放的 MP4。Steam 下载器内置 .NET 10，创意工坊导入的系统兼容性以微软的运行时支持列表为准。[.NET 10 系统要求](https://github.com/dotnet/core/blob/main/release-notes/10.0/supported-os.md)
+请选择类型为「视频」（Video）且包含独立 MP4 的作品。网页、场景和应用程序壁纸无法导入。下载器的系统兼容性请参阅 [.NET 10 系统要求](https://github.com/dotnet/core/blob/main/release-notes/10.0/supported-os.md)。
 
-### 登录与下载限制
+### Steam 登录与隐私
 
-默认将 Steam 会话保存在 macOS 钥匙串，方便下次直接粘贴链接导入。勾选「不保存 Steam 登录」后，应用会记住这个选择。需要下载时会跳过已有会话，扫码或使用账号密码临时登录，结束后不会保存新会话。取消勾选可继续使用原会话。要删除已保存的会话，请点「清除 Steam 登录」。
+- 默认将 Steam 会话保存在 macOS 钥匙串。会话有效时，下次粘贴链接即可一键导入。
+- 勾选「不保存 Steam 登录」后，应用会记住这个选择。每次下载时临时登录，跳过已有会话，也不保存新会话。
+- 取消勾选后可恢复使用原会话。要删除已保存的会话，请先取消勾选，再点「清除 Steam 登录」。
 
-下载器只从允许的 Steam HTTPS 地址获取文件，拒绝重定向。每个作品最多下载 16 个匹配文件（MP4 和 project.json），合计不超过 2 GiB，每份 JSON 最多 1 MiB。应用只保留选中的 MP4，并移除执行权限。导入、预览和播放均检查 MP4 结构，拒绝引用网络或其他文件的媒体。
+### 下载与播放的安全检查
+
+| 检查项 | 应用如何处理 |
+| --- | --- |
+| 作品与来源 | 核对 Wallpaper Engine 的应用 ID（`431960`）和作品类型。只从允许的 Steam HTTPS 地址下载文件，拒绝重定向。 |
+| 下载范围 | 每次只下载 MP4 和 `project.json`，最多 **16 个文件**，合计不超过 **2 GiB**，每份 JSON 最多 **1 MiB**。 |
+| 文件与权限 | 拒绝指向下载目录之外的路径、符号链接和有多个硬链接的文件。移除下载文件的执行权限，最终只把选中的 MP4 存入壁纸库。 |
+| 视频格式 | 检查 MP4 容器结构和视频轨，拒绝仅修改扩展名的非视频文件，以及引用其他本地文件或网络资源的视频。 |
+
+本地导入和创意工坊下载都会检查视频格式。生成缩略图和静态大图、播放预览或循环背景时也会检查。检查不会修改你选择的本地原文件。
 
 ### 管理已下载壁纸
 
@@ -61,4 +85,8 @@ zsh combined/build.sh
 
 ## English
 
-A macOS menu-bar app that plays muted, looping video backgrounds inside Codex and Antigravity windows. Use a local MP4 or import a Wallpaper Engine video from Steam Workshop. Set each app independently or share a background between them. [Download the universal macOS build](https://github.com/1789984734/ai-boot-animations/releases/latest/download/Codex-Antigravity-Unified-macOS.zip)
+A macOS menu-bar app that plays muted, looping video backgrounds inside Codex and Antigravity windows. Use a local MP4 or import a Wallpaper Engine video from Steam Workshop. Set each app independently or share a background between them.
+
+When you switch wallpapers, the app waits for the first frame, then crossfades over 0.5 seconds. If loading fails, the current wallpaper stays in place. The app checks for self-contained MP4 video, restricts Workshop download sources and file sizes, and lets you sign in to Steam without saving the session.
+
+[Download the universal macOS build](https://github.com/1789984734/ai-boot-animations/releases/latest/download/Codex-Antigravity-Unified-macOS.zip)
