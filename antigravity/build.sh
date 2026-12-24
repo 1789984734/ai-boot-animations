@@ -18,7 +18,7 @@ WORKSHOP=../workshop
 TMPB=$(mktemp -d)
 for ARCH in arm64 x86_64; do
   swiftc -O -target $ARCH-apple-macos13 -o "$TMPB/$ARCH" Sources/main.swift \
-    "$WORKSHOP/SteamWorkshop.swift" "$WORKSHOP/SteamWorkshopSheet.swift" \
+    "$WORKSHOP"/SteamWorkshop{,Diagnostics,Sheet}.swift \
     -framework AppKit -framework AVFoundation -framework Security 2> >(grep -v -E 'deprecated|^\s*(\||`|[0-9]+ \|)' >&2)
 done
 lipo -create "$TMPB/arm64" "$TMPB/x86_64" -output "$APP/Contents/MacOS/AntigravityBootAnimation"

@@ -4,6 +4,19 @@ set -euo pipefail
 workshop_dir="${0:A:h}"
 helper_dest="$1"
 resource_dest="$2"
+# 旧的独立版默认构建通用包。二合一版显式传入主程序的目标架构。
+target="${3:-universal}"
+trim_options=()
+case "$target" in
+  arm64)
+    platforms=(arm64)
+    # SteamKit2 和 protobuf-net 依赖反射。完全裁剪会破坏登录会话的读写。
+    # .NET 10 裁剪默认禁用 DefaultValueAttribute，导致 SteamKit 请求头丢失方法名和任务编号。
+    trim_options=(-p:PublishTrimmed=true -p:TrimMode=partial -p:_DefaultValueAttributeSupport=true)
+    ;;
+  universal) platforms=(arm64 x64) ;;
+  *) echo "不支持的下载器目标架构 $target" >&2; exit 1 ;;
+esac
 cache="$workshop_dir/build"
 sdk_version=10.0.404
 depot_commit=c553ef4d60c00a4f5fd16c9fe017f569001589ff
@@ -14,8 +27,9 @@ zmodload zsh/system
 touch "$cache/build.lock"
 zsystem flock -t 240 "$cache/build.lock"
 
-fingerprint=$(cat "$0" "$workshop_dir/depot-downloader.patch" "$workshop_dir/WorkshopPolicy.cs" | shasum -a 256 | cut -d ' ' -f 1)
-payload="$cache/$fingerprint"
+helper_sources=("$workshop_dir"/Workshop{Policy,Diagnostics}.cs)
+fingerprint=$(cat "$0" "$workshop_dir/depot-downloader.patch" "${helper_sources[@]}" | shasum -a 256 | cut -d ' ' -f 1)
+payload="$cache/$fingerprint-$target"
 stage=$(mktemp -d "$cache/stage.XXXXXXXX")
 trap 'rm -rf "$stage"' EXIT
 
@@ -55,16 +69,16 @@ build_payload() {
   print -r -- "$depot_sha  $archive" | shasum -a 256 -c
   tar -xzf "$archive" -C "$source_dir" --strip-components 1
   (cd "$source_dir" && patch -s -p1 < "$workshop_dir/depot-downloader.patch")
-  cp "$workshop_dir/WorkshopPolicy.cs" "$source_dir/DepotDownloader/"
+  cp "${helper_sources[@]}" "$source_dir/DepotDownloader/"
   tar --format ustar --uid 0 --gid 0 --uname root --gname root --no-mac-metadata \
     -czf "$stage/payload/DepotDownloader-source.tar.gz" -C "$stage" DepotDownloader
   cp "$source_dir/LICENSE" "$stage/payload/DepotDownloader-LICENSE"
-  for platform in arm64 x64; do
+  for platform in "${platforms[@]}"; do
     (
       cd "$source_dir"
       DOTNET_CLI_HOME="$cache/dotnet-cli" NUGET_PACKAGES="$cache/nuget" DOTNET_NOLOGO=1 \
         "$dotnet_bin" publish DepotDownloader/DepotDownloader.csproj --disable-build-servers \
-        -c Release -r "osx-$platform" --self-contained -p:PublishSingleFile=true \
+        -c Release -r "osx-$platform" --self-contained "${trim_options[@]}" -p:PublishSingleFile=true \
         -p:EnableCompressionInSingleFile=true -p:DebugType=none -p:DebugSymbols=false -o "$stage/$platform"
     )
     cp "$stage/$platform/DepotDownloader" "$stage/payload/SteamWorkshop-$platform"
@@ -74,7 +88,7 @@ build_payload() {
 
 if [[ ! -d "$payload" ]]; then build_payload; fi
 mkdir -p "$helper_dest" "$resource_dest"
-for platform in arm64 x64; do
+for platform in "${platforms[@]}"; do
   cp "$payload/SteamWorkshop-$platform" "$helper_dest/"
   codesign --force --sign - "$helper_dest/SteamWorkshop-$platform" 2>/dev/null
 done

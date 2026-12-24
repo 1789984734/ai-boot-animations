@@ -35,6 +35,7 @@ final class SteamWorkshopSheet: NSWindowController {
     private let password = NSSecureTextField()
     private let code = NSSecureTextField()
     private let status = NSTextField(wrappingLabelWithString: "")
+    private let copyButton = NSButton(title: "复制诊断信息", target: nil, action: nil)
     private let qrView = NSImageView()
     private let spinner = NSProgressIndicator()
     private let stack = NSStackView()
@@ -78,8 +79,11 @@ final class SteamWorkshopSheet: NSWindowController {
         code.setAccessibilityLabel("Steam Guard 验证码")
         for field in [account, password] { field.widthAnchor.constraint(equalToConstant: 394).isActive = true }
         code.widthAnchor.constraint(equalToConstant: 210).isActive = true
-        status.preferredMaxLayoutWidth = 394
+        status.preferredMaxLayoutWidth = 368
+        status.widthAnchor.constraint(lessThanOrEqualToConstant: 368).isActive = true
         status.textColor = .secondaryLabelColor
+        copyButton.isHidden = true
+        copyButton.toolTip = "仅复制本次导入的阶段、耗时、登录方式和结果，不包含账号、链接或登录凭据。"
         temporaryLogin.state = UserDefaults.standard.bool(forKey: Self.temporaryLoginKey) ? .on : .off
         temporaryLogin.toolTip = "启用后不使用或保存登录会话。钥匙串中已有的登录会保留。"
         spinner.style = .spinning
@@ -100,7 +104,7 @@ final class SteamWorkshopSheet: NSWindowController {
         stack.spacing = 10
         stack.detachesHiddenViews = true
         stack.edgeInsets = NSEdgeInsets(top: 18, left: 20, bottom: 18, right: 20)
-        for view in [linkRow, mode, temporaryLogin, credentials, feedback, qrBox, approval, codePrompt, actions] {
+        for view in [linkRow, mode, temporaryLogin, credentials, feedback, copyButton, qrBox, approval, codePrompt, actions] {
             stack.addArrangedSubview(view)
         }
         window?.contentView = stack
@@ -120,7 +124,7 @@ final class SteamWorkshopSheet: NSWindowController {
             (startButton, #selector(startImport)), (closeButton, #selector(closeSheet)),
             (forgetButton, #selector(forgetSession)), (approveButton, #selector(approveOnPhone)),
             (useCodeButton, #selector(useGuardCode)), (submitCodeButton, #selector(submitGuardCode)),
-            (code, #selector(submitGuardCode))
+            (code, #selector(submitGuardCode)), (copyButton, #selector(copyDiagnostics))
         ]
         for (control, action) in actions {
             control.target = self
@@ -144,6 +148,7 @@ final class SteamWorkshopSheet: NSWindowController {
     }
 
     @objc private func loginPreferenceChanged() {
+        copyButton.isHidden = true
         UserDefaults.standard.set(temporaryLogin.state == .on, forKey: Self.temporaryLoginKey)
         status.stringValue = temporaryLogin.state == .on ? "将临时登录，跳过已有会话。取消勾选可恢复使用。" : ""
         let keepCredentials = mode.selectedTag() == LoginMode.credentials.rawValue
@@ -193,6 +198,14 @@ final class SteamWorkshopSheet: NSWindowController {
         if let string = NSPasteboard.general.string(forType: .string) { link.stringValue = string }
     }
 
+    @objc private func copyDiagnostics() {
+        let board = NSPasteboard.general
+        board.clearContents()
+        if board.setString(importer.diagnostics.report, forType: .string) {
+            copyButton.title = "已复制诊断信息"
+        }
+    }
+
     @objc private func modeChanged() {
         password.stringValue = ""
         refresh()
@@ -214,6 +227,8 @@ final class SteamWorkshopSheet: NSWindowController {
 
     @objc private func startImport() {
         guard job == nil else { return }
+        copyButton.isHidden = true
+        copyButton.title = "复制诊断信息"
         let text = link.stringValue
         guard SteamWorkshopItem.id(from: text) != nil else {
             show(SteamWorkshopError.invalidLink.localizedDescription)
@@ -233,32 +248,38 @@ final class SteamWorkshopSheet: NSWindowController {
 
     private func performImport(_ text: String, login: SteamWorkshopLogin) async {
         defer { job = nil; hideAuthentication(); refresh() }
+        let diagnostics = importer.diagnostics
+        diagnostics.begin(login)
         do {
             let remember = temporaryLogin.state == .off
             let result = try await importer.importVideo(link: text, login: login, remember: remember, progress: onProgress)
             try Task.checkCancellation()
-            guard applyVideo(result.video) else {
-                show("MP4 已下载，但无法保存循环背景设置。")
-                return
-            }
+            diagnostics.enter(.apply, progress: onProgress)
+            guard applyVideo(result.video) else { throw SteamWorkshopError.settings }
+            diagnostics.completed()
             if !remember || result.savedSession {
                 dismiss()
             } else {
                 closeButton.title = "完成"
+                copyButton.isHidden = false
                 show("已设为循环背景。钥匙串未能保存 Steam 登录，下次需要重新登录。")
             }
         } catch {
-            if Task.isCancelled { return }
-            if case SteamWorkshopError.sessionExpired = error { reloadSession() }
-            show((error as? SteamWorkshopError)?.localizedDescription ?? SteamWorkshopError.downloadFailed.localizedDescription)
+            if Task.isCancelled { diagnostics.cancelled(); return }
+            let failure = SteamWorkshopError.classify(error)
+            diagnostics.failed(failure)
+            if failure == .sessionExpired { reloadSession() }
+            copyButton.isHidden = false
+            show(diagnostics.message(failure))
         }
     }
 
     private func onProgress(_ progress: SteamWorkshopProgress) {
         hideAuthentication()
         switch progress {
-        case .checking: show("正在读取创意工坊作品…")
-        case .signingIn: show("正在连接 Steam…")
+        case .stage(let stage):
+            let prefix = stage == .details ? "已登录，" : ""
+            show("\(prefix)正在\(stage.title)…")
         case .qr(let url):
             qrView.image = qrImage(url)
             qrBox.isHidden = false
@@ -271,7 +292,6 @@ final class SteamWorkshopSheet: NSWindowController {
             code.stringValue = ""
             show(retry ? "验证码有误，请重新输入。" : (email ? "请输入邮件中的 Steam Guard 验证码。" : "请输入 Steam 手机 App 中的验证码。"))
             window?.makeFirstResponder(code)
-        case .downloading: show("已登录，正在从 Steam 下载 MP4…")
         }
     }
 
@@ -310,6 +330,7 @@ final class SteamWorkshopSheet: NSWindowController {
     }
 
     @objc private func forgetSession() {
+        copyButton.isHidden = true
         do {
             try importer.keychain.clear()
             reloadSession()
