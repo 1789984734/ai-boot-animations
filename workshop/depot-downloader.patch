@@ -17,6 +17,12 @@
 @@ -56 +54 @@
 -                    using var fs = IsolatedStorage.OpenFile(filename, FileMode.Open, FileAccess.Read);
 +                    using var fs = File.Open(filename, FileMode.Open, FileAccess.Read);
+@@ -60 +58 @@
+-                catch (IOException ex)
++                catch (Exception ex) when (ex is IOException or InvalidDataException or ProtoException or UnauthorizedAccessException)
+@@ -62 +60 @@
+-                    Console.WriteLine("Failed to load account settings: {0}", ex.Message);
++                    WorkshopDiagnostics.Pipe.WriteLine("WORKSHOP_ERROR sessionRead");
 @@ -75,0 +74,2 @@
 +            if (!ContentDownloader.Config.RememberPassword) return;
 +
@@ -40,21 +46,45 @@
 @@ -91,2 +94,0 @@
 -            filename = filename.Replace('\\', '/');
 -
-@@ -342 +344,4 @@
+@@ -307,0 +310 @@
++            WorkshopDiagnostics.Stage("connect");
+@@ -342 +345 @@
 -            if (!string.IsNullOrEmpty(details?.file_url))
-+            if (appId != 431960 || details == null || details.consumer_appid != appId || details.publishedfileid != publishedFileId)
++            if (details == null)
+@@ -344 +347,2 @@
+-                await DownloadWebFile(appId, details.filename, details.file_url);
++                WorkshopDiagnostics.Pipe.WriteLine("WORKSHOP_ERROR missing");
++                return;
+@@ -346 +350,9 @@
+-            else if (details?.hcontent_file > 0)
++            if (details.result != 0 && details.result != (uint)EResult.OK)
++            {
++                WorkshopDiagnostics.SteamFailure((EResult)details.result);
++                return;
++            }
++            if (appId != 431960 || details.consumer_appid != appId || details.publishedfileid != publishedFileId)
 +                throw new ContentDownloaderException(WorkshopPolicy.UnsafeFile);
 +
 +            if (!string.IsNullOrEmpty(details.file_url))
-@@ -346 +351 @@
--            else if (details?.hcontent_file > 0)
+@@ -347,0 +360,6 @@
++                WorkshopDiagnostics.Stage("files");
++                await DownloadWebFile(appId, details.filename, details.file_url);
++            }
 +            else if (details.hcontent_file > 0)
-@@ -380,0 +386,4 @@
++            {
++                WorkshopDiagnostics.Stage("license");
+@@ -352 +370 @@
+-                Console.WriteLine("Unable to locate manifest ID for published file {0}", publishedFileId);
++                WorkshopDiagnostics.Pipe.WriteLine("WORKSHOP_ERROR noManifest");
+@@ -380,0 +399,4 @@
 +            fileName = fileName?.Replace('\\', '/');
 +            if (!TestIsFileIncluded(fileName))
 +                throw new ContentDownloaderException(WorkshopPolicy.UnsafeFile);
 +
-@@ -394,7 +403,2 @@
+@@ -383 +405 @@
+-                Console.WriteLine("Error: Unable to create install directories!");
++                WorkshopDiagnostics.Pipe.WriteLine("WORKSHOP_ERROR storage");
+@@ -394,7 +416,2 @@
 -            using (var file = File.OpenWrite(fileStagingPath))
 -            using (var client = HttpClientFactory.CreateHttpClient())
 -            {
@@ -64,20 +94,49 @@
 -            }
 +            using var client = HttpClientFactory.CreateHttpClient();
 +            await WorkshopPolicy.DownloadAsync(client, url, fileName, fileStagingPath);
-@@ -436,0 +441 @@
-+                    Console.WriteLine("WORKSHOP_NO_LICENSE");
-@@ -644,0 +650 @@
+@@ -436,0 +454 @@
++                    WorkshopDiagnostics.Pipe.WriteLine("WORKSHOP_NO_LICENSE");
+@@ -567 +585 @@
+-                Console.WriteLine("Depot {0} is not available from this account.", depotId);
++                WorkshopDiagnostics.Pipe.WriteLine("WORKSHOP_ERROR accessDenied");
+@@ -592 +610 @@
+-                Console.WriteLine("No valid depot key for {0}, unable to download.", depotId);
++                WorkshopDiagnostics.Pipe.WriteLine("WORKSHOP_ERROR accessDenied");
+@@ -600 +618 @@
+-                Console.WriteLine("Error: Unable to create install directories!");
++                WorkshopDiagnostics.Pipe.WriteLine("WORKSHOP_ERROR storage");
+@@ -644,0 +663 @@
 +            public readonly WorkshopBudget Budget = new();
-@@ -751,0 +758 @@
+@@ -661,0 +681 @@
++            WorkshopDiagnostics.Stage("servers");
+@@ -662,0 +683 @@
++            WorkshopDiagnostics.Stage("manifest");
+@@ -697,0 +719 @@
++            WorkshopDiagnostics.Stage("files");
+@@ -751,0 +774,2 @@
++                    Exception lastError = null;
 +                    var attempts = 0;
-@@ -806,0 +814 @@
+@@ -786,0 +811 @@
++                                    WorkshopDiagnostics.Pipe.WriteLine("WORKSHOP_ERROR noManifest");
+@@ -807 +832,2 @@
+-                        catch (TaskCanceledException)
 +                        catch (ContentDownloaderException) { throw; }
-@@ -848 +856 @@
++                        catch (TaskCanceledException e)
+@@ -808,0 +835 @@
++                            lastError = e;
+@@ -812,0 +840 @@
++                            lastError = e;
+@@ -844,0 +873 @@
++                            lastError = e;
+@@ -848 +877 @@
 -                    } while (newManifest == null);
 +                    } while (newManifest == null && ++attempts < 6);
-@@ -858,0 +867 @@
+@@ -852 +881 @@
+-                        Console.WriteLine("\nUnable to download manifest {0} for depot {1}", depot.ManifestId, depot.DepotId);
++                        WorkshopDiagnostics.Failure(lastError);
+@@ -858,0 +888 @@
 +                    if (newManifest.Files.Count > 65536) throw new ContentDownloaderException(WorkshopPolicy.Limit);
-@@ -873 +882,7 @@
+@@ -873 +903,7 @@
 -            var filesAfterExclusions = newManifest.Files.AsParallel().Where(f => TestIsFileIncluded(f.FileName)).ToList();
 +            var filesAfterExclusions = new List<DepotManifest.FileData>();
 +            foreach (var file in newManifest.Files)
@@ -86,9 +145,18 @@
 +                downloadCounter.Budget.Reserve(file);
 +                filesAfterExclusions.Add(file);
 +            }
-@@ -1133,0 +1149 @@
+@@ -1021 +1057 @@
+-                    throw new ContentDownloaderException(string.Format("Failed to allocate file {0}: {1}", fileFinalPath, ex.Message));
++                    throw new IOException("Unable to prepare the download file.", ex);
+@@ -1092 +1128 @@
+-                                    throw new ContentDownloaderException(string.Format("Failed to resize file to expected size {0}: {1}", fileFinalPath, ex.Message));
++                                    throw new IOException("Unable to prepare the download file.", ex);
+@@ -1124 +1160 @@
+-                            throw new ContentDownloaderException(string.Format("Failed to allocate file {0}: {1}", fileFinalPath, ex.Message));
++                            throw new IOException("Unable to prepare the download file.", ex);
+@@ -1133,0 +1170 @@
 +                    WorkshopPolicy.Protect(fileFinalPath);
-@@ -1160,9 +1176 @@
+@@ -1160,9 +1197 @@
 -            var fileIsExecutable = file.Flags.HasFlag(EDepotFileFlag.Executable);
 -            if (fileIsExecutable && (!fileDidExist || oldManifestFile == null || !oldManifestFile.Flags.HasFlag(EDepotFileFlag.Executable)))
 -            {
@@ -99,51 +167,105 @@
 -                PlatformUtilities.SetExecutable(fileFinalPath, false);
 -            }
 +            WorkshopPolicy.Protect(fileFinalPath);
-@@ -1197,0 +1206 @@
+@@ -1197,0 +1227,2 @@
++            Exception lastError = null;
 +            var attempts = 0;
-@@ -1233,0 +1243 @@
+@@ -1234 +1265,2 @@
+-                    catch (TaskCanceledException)
 +                    catch (ContentDownloaderException) { throw; }
-@@ -1272 +1282 @@
++                    catch (TaskCanceledException e)
+@@ -1235,0 +1268 @@
++                        lastError = e;
+@@ -1240,0 +1274 @@
++                        lastError = e;
+@@ -1268,0 +1303 @@
++                        lastError = e;
+@@ -1272 +1307 @@
 -                } while (written == 0);
 +                } while (written == 0 && ++attempts < 6);
-@@ -1274 +1284 @@
+@@ -1274 +1309 @@
 -                if (written == 0)
 +                if (written != chunk.UncompressedLength)
+@@ -1276 +1311 @@
+-                    Console.WriteLine("Failed to find any server with chunk {0} for depot {1}. Aborting.", chunkID, depot.DepotId);
++                    WorkshopDiagnostics.Failure(lastError);
 --- a/DepotDownloader/Program.cs
 +++ b/DepotDownloader/Program.cs
-@@ -41,2 +40,0 @@
--            AccountSettingsStore.LoadFromFile("account.config");
+@@ -23,0 +24,15 @@
++            if (!args.Contains("-pubfile")) return await Run(args);
++            WorkshopDiagnostics.Begin();
++            try
++            {
++                return await Run(args);
++            }
++            catch (Exception error)
++            {
++                WorkshopDiagnostics.Failure(error);
++                return 1;
++            }
++        }
++
++        static async Task<int> Run(string[] args)
++        {
+@@ -40,2 +54,0 @@
 -
-@@ -69,0 +68 @@
+-            AccountSettingsStore.LoadFromFile("account.config");
+@@ -69,0 +83 @@
 +            AccountSettingsStore.LoadFromFile("account.config");
-@@ -360 +359 @@
+@@ -183,12 +196,0 @@
+-                    catch (Exception ex) when (
+-                        ex is ContentDownloaderException
+-                        || ex is OperationCanceledException)
+-                    {
+-                        Console.WriteLine(ex.Message);
+-                        return 1;
+-                    }
+-                    catch (Exception e)
+-                    {
+-                        Console.WriteLine("Download failed to due to an unhandled exception: {0}", e.Message);
+-                        throw;
+-                    }
+@@ -360 +362 @@
 -                        Console.Write("Enter account password for \"{0}\": ", username);
-+                        Console.WriteLine("WORKSHOP_PASSWORD");
++                        WorkshopDiagnostics.Pipe.WriteLine("WORKSHOP_PASSWORD");
 --- a/DepotDownloader/Steam3Session.cs
 +++ b/DepotDownloader/Steam3Session.cs
 @@ -11 +10,0 @@
 -using QRCoder;
-@@ -460,0 +460 @@
-+                            Console.WriteLine("WORKSHOP_AUTH_FAILED");
-@@ -497,0 +498 @@
-+                            Console.WriteLine("WORKSHOP_AUTH_FAILED");
-@@ -515 +516 @@
+@@ -235 +234 @@
+-                Console.WriteLine($"Failed to request FreeOnDemand license for app {appId}: {ex.Message}");
++                WorkshopDiagnostics.Failure(ex);
+@@ -250,0 +250 @@
++                WorkshopDiagnostics.SteamFailure(depotKey.Result);
+@@ -299,0 +300 @@
++                WorkshopDiagnostics.SteamFailure(cdnAuth.Result);
+@@ -345,0 +347 @@
++            WorkshopDiagnostics.SteamFailure(details.Result);
+@@ -420,0 +423 @@
++            if (!IsLoggedOn) WorkshopDiagnostics.Stage("authenticate");
+@@ -461 +464 @@
+-                            Console.Error.WriteLine("Failed to authenticate with Steam: " + ex.Message);
++                            WorkshopDiagnostics.Failure(ex);
+@@ -498 +501 @@
+-                            Console.Error.WriteLine("Failed to authenticate with Steam: " + ex.Message);
++                            WorkshopDiagnostics.Failure(ex);
+@@ -515 +518 @@
 -                        if (result.NewGuardData != null)
 +                        if (ContentDownloader.Config.RememberPassword)
-@@ -517 +518,4 @@
+@@ -517 +520,4 @@
 -                            AccountSettingsStore.Instance.GuardData[result.AccountName] = result.NewGuardData;
 +                            if (result.NewGuardData != null)
 +                                AccountSettingsStore.Instance.GuardData[result.AccountName] = result.NewGuardData;
 +                            else
 +                                AccountSettingsStore.Instance.GuardData.Remove(result.AccountName);
-@@ -519,4 +523,2 @@
+@@ -519,4 +525,2 @@
 -                            if (ContentDownloader.Config.UseQrCode)
 -                            {
 -                                Console.WriteLine($"Success! Next time you can login with -username {result.AccountName} -remember-password instead of -qr.");
 -                            }
 +                            AccountSettingsStore.Instance.LoginTokens[result.AccountName] = result.RefreshToken;
 +                            AccountSettingsStore.Save();
-@@ -524,7 +525,0 @@
+@@ -524,7 +527,0 @@
 -                        else
 -                        {
 -                            AccountSettingsStore.Instance.GuardData.Remove(result.AccountName);
@@ -151,22 +273,34 @@
 -
 -                        AccountSettingsStore.Instance.LoginTokens[result.AccountName] = result.RefreshToken;
 -                        AccountSettingsStore.Save();
-@@ -537,0 +533 @@
-+                        Console.WriteLine("WORKSHOP_AUTH_FAILED");
-@@ -615 +611 @@
+@@ -538 +535 @@
+-                        Console.Error.WriteLine("Failed to authenticate with Steam: " + ex.Message);
++                        WorkshopDiagnostics.Failure(ex);
+@@ -566 +563 @@
+-                Console.WriteLine("Could not connect to Steam after 10 tries");
++                WorkshopDiagnostics.Pipe.WriteLine("WORKSHOP_ERROR connection");
+@@ -615 +612 @@
 -                        Console.Write("Please enter your 2 factor auth code from your authenticator app: ");
-+                        Console.WriteLine("WORKSHOP_CODE app");
-@@ -625 +621 @@
++                        WorkshopDiagnostics.Pipe.WriteLine("WORKSHOP_CODE app");
+@@ -625 +622 @@
 -                    Console.WriteLine($"Access token was rejected ({loggedOn.Result}).");
-+                    Console.WriteLine("WORKSHOP_SESSION_EXPIRED");
-@@ -633 +629 @@
++                    WorkshopDiagnostics.Pipe.WriteLine("WORKSHOP_SESSION_EXPIRED");
+@@ -633 +630 @@
 -                        Console.Write("Please enter the authentication code sent to your email address: ");
-+                        Console.WriteLine("WORKSHOP_CODE email");
-@@ -662,0 +659 @@
-+                Console.WriteLine("WORKSHOP_AUTH_FAILED");
++                        WorkshopDiagnostics.Pipe.WriteLine("WORKSHOP_CODE email");
+@@ -655 +652 @@
+-                Console.WriteLine("Unable to login to Steam3: {0}", loggedOn.Result);
++                WorkshopDiagnostics.SteamFailure(loggedOn.Result);
+@@ -663 +660 @@
+-                Console.WriteLine("Unable to login to Steam3: {0}", loggedOn.Result);
++                WorkshopDiagnostics.SteamFailure(loggedOn.Result);
 @@ -672,0 +670 @@
-+            if (logonDetails.Username != null) Console.WriteLine("WORKSHOP_SIGNED_IN " + logonDetails.Username);
-@@ -705,12 +703 @@
++            if (logonDetails.Username != null) WorkshopDiagnostics.Pipe.WriteLine("WORKSHOP_SIGNED_IN " + logonDetails.Username);
+@@ -685 +683,2 @@
+-                Console.WriteLine("Unable to get license list: {0} ", licenseList.Result);
++                WorkshopDiagnostics.Stage("license");
++                WorkshopDiagnostics.SteamFailure(licenseList.Result);
+@@ -705,12 +704 @@
 -            // Encode the link as a QR code
 -            using var qrGenerator = new QRCodeGenerator();
 -            var qrCodeData = qrGenerator.CreateQrCode(challengeUrl, QRCodeGenerator.ECCLevel.L);
@@ -179,7 +313,7 @@
 -            {
 -                Console.WriteLine(line);
 -            }
-+            Console.WriteLine("WORKSHOP_QR " + challengeUrl);
++            WorkshopDiagnostics.Pipe.WriteLine("WORKSHOP_QR " + challengeUrl);
 --- a/DepotDownloader/ConsoleAuthenticator.cs
 +++ b/DepotDownloader/ConsoleAuthenticator.cs
 @@ -4,0 +5 @@
@@ -239,7 +373,7 @@
 -            return Task.FromResult(code!);
 +        public async Task<bool> AcceptDeviceConfirmationAsync()
 +        {
-+            Console.WriteLine("WORKSHOP_APPROVAL");
++            WorkshopDiagnostics.Pipe.WriteLine("WORKSHOP_APPROVAL");
 +            return await Console.In.ReadLineAsync() != "code";
 @@ -63,2 +25 @@
 -        /// <inheritdoc />
@@ -254,7 +388,7 @@
 -            Console.Error.WriteLine("STEAM GUARD! Use the Steam Mobile App to confirm your sign in...");
 -
 -            return Task.FromResult(true);
-+            Console.WriteLine($"WORKSHOP_CODE {source}{(previousCodeWasIncorrect ? " retry" : "")}");
++            WorkshopDiagnostics.Pipe.WriteLine($"WORKSHOP_CODE {source}{(previousCodeWasIncorrect ? " retry" : "")}");
 +            return await Console.In.ReadLineAsync() ?? throw new EndOfStreamException();
 --- a/DepotDownloader/CDNClientPool.cs
 +++ b/DepotDownloader/CDNClientPool.cs

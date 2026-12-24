@@ -2,32 +2,6 @@ import Foundation
 import Security
 import Darwin
 
-enum SteamWorkshopError: LocalizedError {
-    case invalidLink, unavailableItem, wrongApp, notVideo, noVideo
-    case downloaderUnavailable, loginFailed, sessionExpired, noLicense, downloadFailed
-    case limitExceeded, blockedSource, unsafeFile
-    case keychain(OSStatus)
-
-    var errorDescription: String? {
-        switch self {
-        case .invalidLink: return "请输入 Steam 创意工坊作品链接。"
-        case .unavailableItem: return "Steam 无法读取该作品。请确认链接有效，且作品仍可访问。"
-        case .wrongApp: return "这不是 Wallpaper Engine 的创意工坊作品。"
-        case .notVideo: return "请选择 Wallpaper Engine 中类型为「视频」的壁纸。"
-        case .noVideo: return "作品里没有找到可播放的原始 MP4。"
-        case .downloaderUnavailable: return "找不到 Steam 下载组件，请重新构建或安装应用。"
-        case .loginFailed: return "Steam 登录失败。请检查账号与验证码，或改用扫码登录。"
-        case .sessionExpired: return "已保存的 Steam 登录已失效，请重新登录。"
-        case .noLicense: return "该 Steam 账号无法访问 Wallpaper Engine。请使用已购买它的账号。"
-        case .downloadFailed: return "Steam 下载未完成。请检查网络并重试。"
-        case .limitExceeded: return "超过导入限制。每次最多 16 个匹配文件、合计 2 GiB，每份 JSON 最多 1 MiB。"
-        case .blockedSource: return "已阻止不受信任的下载地址或重定向。"
-        case .unsafeFile: return "文件未通过安全检查。请选择不引用其他文件或网络资源的独立 MP4。"
-        case .keychain: return "无法访问 macOS 钥匙串中的 Steam 会话。"
-        }
-    }
-}
-
 private enum WorkshopLimits {
     static let files = 16
     static let bytes: Int64 = 2 * 1024 * 1024 * 1024
@@ -79,7 +53,7 @@ struct SteamWorkshopItem: Decodable {
         return id
     }
 
-    static func fetch(_ id: UInt64) async throws -> SteamWorkshopItem {
+    static func fetch(_ id: UInt64, diagnostics: WorkshopDiagnostics) async throws -> SteamWorkshopItem {
         let api = URL(string: "https://api.steampowered.com/ISteamRemoteStorage/GetPublishedFileDetails/v1/")!
         var request = URLRequest(url: api, timeoutInterval: 25)
         request.httpMethod = "POST"
@@ -90,14 +64,15 @@ struct SteamWorkshopItem: Decodable {
         let (bytes, response) = try await session.bytes(for: request)
         guard let http = response as? HTTPURLResponse, http.url == api,
               !(300..<400).contains(http.statusCode) else { throw SteamWorkshopError.blockedSource }
-        guard http.statusCode == 200 else { throw SteamWorkshopError.unavailableItem }
+        guard http.statusCode == 200 else { throw await diagnostics.http(http.statusCode) }
         guard http.expectedContentLength <= WorkshopLimits.json else { throw SteamWorkshopError.limitExceeded }
         var data = Data()
         for try await byte in bytes {
             guard data.count < WorkshopLimits.json else { throw SteamWorkshopError.limitExceeded }
             data.append(byte)
         }
-        guard let item = try? JSONDecoder().decode(Response.self, from: data).response.publishedfiledetails.first,
+        let details = try JSONDecoder().decode(Response.self, from: data).response.publishedfiledetails
+        guard let item = details.first,
               item.result == 1, item.publishedfileid == String(id) else { throw SteamWorkshopError.unavailableItem }
         guard item.consumer_app_id == appID else { throw SteamWorkshopError.wrongApp }
         guard item.tags?.contains(where: { $0.tag.lowercased() == "video" }) == true else {
@@ -130,7 +105,7 @@ struct SteamWorkshopKeychain {
         var result: CFTypeRef?
         let status = SecItemCopyMatching(lookup as CFDictionary, &result)
         if status == errSecItemNotFound { return nil }
-        guard status == errSecSuccess, let data = result as? Data else { throw SteamWorkshopError.keychain(status) }
+        guard status == errSecSuccess, let data = result as? Data else { throw SteamWorkshopError.keychain }
         return try JSONDecoder().decode(SteamWorkshopSession.self, from: data)
     }
 
@@ -141,13 +116,13 @@ struct SteamWorkshopKeychain {
         if status == errSecItemNotFound {
             status = SecItemAdd(query.merging(attributes) { _, replacement in replacement } as CFDictionary, nil)
         }
-        guard status == errSecSuccess else { throw SteamWorkshopError.keychain(status) }
+        guard status == errSecSuccess else { throw SteamWorkshopError.keychain }
     }
 
     func clear() throws {
         let status = SecItemDelete(query as CFDictionary)
         guard status == errSecSuccess || status == errSecItemNotFound else {
-            throw SteamWorkshopError.keychain(status)
+            throw SteamWorkshopError.keychain
         }
     }
 }
@@ -170,13 +145,16 @@ enum SteamWorkshopLogin {
 }
 
 enum SteamWorkshopProgress {
-    case checking, signingIn, qr(URL), approval, code(email: Bool, retry: Bool), downloading
+    case stage(WorkshopStage), qr(URL), approval, code(email: Bool, retry: Bool)
 }
 
 @MainActor
 final class SteamWorkshopDownloader {
+    let diagnostics: WorkshopDiagnostics
     private var running: Process?
     private var input: FileHandle?
+
+    init(diagnostics: WorkshopDiagnostics) { self.diagnostics = diagnostics }
 
     var canRespond: Bool { running?.isRunning == true }
 
@@ -208,14 +186,16 @@ final class SteamWorkshopDownloader {
         process.arguments = args + login.arguments
         process.standardInput = stdin
         process.standardOutput = output
-        process.standardError = output
+        process.standardError = FileHandle.nullDevice
         defer {
             cancel()
             running = nil
             input = nil
         }
         try Task.checkCancellation()
-        try process.run()
+        diagnostics.enter(.launch, progress: progress)
+        do { try process.run() }
+        catch { throw SteamWorkshopError.downloaderUnavailable }
         running = process
         let writer = stdin.fileHandleForWriting
         _ = fcntl(writer.fileDescriptor, F_SETNOSIGPIPE, 1)
@@ -224,6 +204,10 @@ final class SteamWorkshopDownloader {
         var exit = ended.makeAsyncIterator()
         let status = await exit.next()
         try Task.checkCancellation()
+        guard let status else { throw SteamWorkshopError.interrupted }
+        let signal = process.terminationReason == .uncaughtSignal
+        diagnostics.exited(status, signal: signal)
+        guard !signal else { throw SteamWorkshopError.interrupted }
         guard status == 0 else { throw SteamWorkshopError.downloadFailed }
         guard let account else { throw SteamWorkshopError.loginFailed }
         return account
@@ -239,7 +223,7 @@ final class SteamWorkshopDownloader {
             switch fields.first {
             case "WORKSHOP_PASSWORD":
                 guard !passwordProvided, case .credentials(_, let password) = login else {
-                    if case .saved = login { throw SteamWorkshopError.sessionExpired }
+                    if case .saved = login { throw SteamWorkshopError.sessionRead }
                     throw SteamWorkshopError.loginFailed
                 }
                 try send(password)
@@ -259,29 +243,45 @@ final class SteamWorkshopDownloader {
                     throw SteamWorkshopError.loginFailed
                 }
                 account = fields[1]
-                progress(.downloading)
-            case "WORKSHOP_SESSION_EXPIRED": throw SteamWorkshopError.sessionExpired
-            case "WORKSHOP_AUTH_FAILED": throw SteamWorkshopError.loginFailed
-            case "WORKSHOP_NO_LICENSE": throw SteamWorkshopError.noLicense
-            case "WORKSHOP_LIMIT": throw SteamWorkshopError.limitExceeded
-            case "WORKSHOP_BLOCKED": throw SteamWorkshopError.blockedSource
-            case "WORKSHOP_UNSAFE_FILE": throw SteamWorkshopError.unsafeFile
-            default: break
+                diagnostics.enter(.details, progress: progress)
+            default:
+                try handleDiagnostic(fields, progress: progress)
             }
         }
         return account
+    }
+
+    private func handleDiagnostic(_ fields: [String], progress: (SteamWorkshopProgress) -> Void) throws {
+        switch fields.first {
+        case "WORKSHOP_STAGE":
+            guard fields.count == 2, let stage = WorkshopStage(rawValue: fields[1]) else { return }
+            diagnostics.enter(stage, progress: progress)
+        case "WORKSHOP_HTTP":
+            guard fields.count == 2, let code = Int(fields[1]) else { throw SteamWorkshopError.downloadFailed }
+            throw diagnostics.http(code)
+        case "WORKSHOP_ERROR": throw diagnostics.helperError(fields)
+        case "WORKSHOP_SESSION_EXPIRED" where fields.count == 1: throw SteamWorkshopError.sessionExpired
+        case "WORKSHOP_AUTH_FAILED": throw SteamWorkshopError.loginFailed
+        case "WORKSHOP_NO_LICENSE": throw SteamWorkshopError.noLicense
+        case "WORKSHOP_LIMIT": throw SteamWorkshopError.limitExceeded
+        case "WORKSHOP_BLOCKED": throw SteamWorkshopError.blockedSource
+        case "WORKSHOP_UNSAFE_FILE": throw SteamWorkshopError.unsafeFile
+        default: break
+        }
     }
 }
 
 @MainActor
 final class SteamWorkshopImporter {
     let keychain: SteamWorkshopKeychain
-    let downloader = SteamWorkshopDownloader()
+    let diagnostics = WorkshopDiagnostics()
+    let downloader: SteamWorkshopDownloader
     private let videoDirectory: URL
     private let helper: URL
 
     init(appSupport: URL, bundle: Bundle = .main, helper: URL? = nil) {
         keychain = SteamWorkshopKeychain(bundle: bundle)
+        downloader = SteamWorkshopDownloader(diagnostics: diagnostics)
         videoDirectory = SteamWorkshopVideo.downloadDirectory(in: appSupport)
         #if arch(arm64)
         let executable = "SteamWorkshop-arm64"
@@ -296,13 +296,15 @@ final class SteamWorkshopImporter {
         -> (video: URL, savedSession: Bool) {
         if !remember, case .saved = login { throw SteamWorkshopError.loginFailed }
         guard let id = SteamWorkshopItem.id(from: link) else { throw SteamWorkshopError.invalidLink }
-        progress(.checking)
-        let item = try await SteamWorkshopItem.fetch(id)
+        diagnostics.enter(.metadata, progress: progress)
+        let item = try await SteamWorkshopItem.fetch(id, diagnostics: diagnostics)
         let folder = videoDirectory.appendingPathComponent("\(id)-\(item.time_updated ?? 0)", isDirectory: true)
         if let cached = try? SteamWorkshopVideo.file(in: folder), await canPlayLoopVideo(cached) {
             try Task.checkCancellation()
+            diagnostics.cached()
             return (cached, remember)
         }
+        diagnostics.enter(.prepare, progress: progress)
         guard FileManager.default.isExecutableFile(atPath: helper.path) else {
             throw SteamWorkshopError.downloaderUnavailable
         }
@@ -315,6 +317,7 @@ final class SteamWorkshopImporter {
         let parts = try await download(id: id, login: login, remember: remember, in: job, progress: progress)
         guard await canPlayLoopVideo(parts.video) else { throw SteamWorkshopError.unsafeFile }
         try Task.checkCancellation()
+        diagnostics.enter(.install, progress: progress)
         let target = try await SteamWorkshopVideo.install(parts.video, in: folder)
         try Task.checkCancellation()
         guard remember else { return (target, false) }
@@ -322,7 +325,10 @@ final class SteamWorkshopImporter {
         do {
             let data = try Data(contentsOf: accountFile)
             try keychain.save(SteamWorkshopSession(account: parts.account, configuration: data))
-        } catch { saved = false }
+        } catch {
+            diagnostics.sessionSaveFailed()
+            saved = false
+        }
         return (target, saved)
     }
 
@@ -335,9 +341,9 @@ final class SteamWorkshopImporter {
                     "-dir", destination.path, "-filelist", files.path,
                     "-loginid", String(UInt32.random(in: 1...UInt32.max))]
         if remember { args.append("-remember-password") }
-        progress(.signingIn)
         do {
             let account = try await downloader.run(helper: helper, args: args, in: job, login: login, progress: progress)
+            diagnostics.enter(.verify, progress: progress)
             return (try SteamWorkshopVideo.file(in: destination), account)
         } catch SteamWorkshopError.sessionExpired {
             if case .saved = login { try? keychain.clear() }

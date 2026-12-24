@@ -1,6 +1,6 @@
-Codex 与 Antigravity 动画合并版
+Codex 与 Antigravity 动画二合一版（Apple 芯片）
 
-主程序的最低系统版本为 macOS 13，包含 Apple 芯片和 Intel 两种架构。需要安装要使用的 Codex 或 Antigravity 桌面应用。
+仅适用于搭载 Apple 芯片（M 系列）的 Mac。主程序需要 macOS 13 或更新版本。请先安装要使用的 Codex 或 Antigravity 桌面应用。
 
 1. 双击 CodexAntigravityBootAnimation.app。设置窗口会自动打开，也可以点菜单栏的动画图标重新打开设置。
 2. 选「Codex」或「Antigravity」，通过「选择 MP4…」或「从 Steam 创意工坊导入…」单独设置循环背景，再调整不透明度。选「两者」可一次应用同一个视频。
@@ -12,6 +12,8 @@ Codex 与 Antigravity 动画合并版
 Steam 导入支持 Wallpaper Engine 的视频壁纸作品链接。首次用已购买 Wallpaper Engine 的 Steam 账号扫码或用账号密码登录。账号、密码和 Steam Guard 验证码都支持 ⌘V。下载组件已随应用打包，Mac 无需安装 Steam 桌面客户端。
 
 默认在 macOS 钥匙串中保存 Steam 会话。勾选「不保存 Steam 登录」后，后续下载将使用临时登录，已有会话保留且不参与下载。取消勾选后可恢复使用或点「清除 Steam 登录」删除它。
+
+下载失败时，导入窗口会提示失败阶段和原因。点「复制诊断信息」只会复制本次导入的记录。本机日志位于 ~/Library/Logs/CodexAntigravityBootAnimation.SteamWorkshop.log，最多 256 KiB。日志不含账号、密码、验证码、令牌、二维码、作品链接或文件路径，不会自动上传。
 
 每次导入最多 16 个匹配文件（MP4 和 project.json），总计不超过 2 GiB，每份 JSON 最多 1 MiB。下载器只允许指定的 Steam HTTPS 来源，拒绝重定向，移除下载文件的执行权限。导入、缩略图和播放仅支持不引用外部资源的独立 MP4。
 

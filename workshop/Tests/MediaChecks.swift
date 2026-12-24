@@ -18,6 +18,7 @@ struct MediaChecks {
         try checkContainer(video)
         try checkDownloads(in: root, video: video)
         try checkLimits(in: root)
+        try await DiagnosticChecks.run(in: root)
         let link = "https://steamcommunity.com/sharedfiles/filedetails/?id=123"
         precondition(SteamWorkshopItem.id(from: link) == 123)
         precondition(SteamWorkshopItem.id(from: link + "&id=456") == nil)

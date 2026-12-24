@@ -4,9 +4,9 @@
 
 ## 下载与安装
 
-**[下载最新 macOS 二合一版（ZIP）](https://github.com/1789984734/ai-boot-animations/releases/latest/download/Codex-Antigravity-Unified-macOS.zip)** · [查看版本说明](https://github.com/1789984734/ai-boot-animations/releases/latest)
+**[下载最新 macOS 二合一版（Apple 芯片，ZIP）](https://github.com/1789984734/ai-boot-animations/releases/latest/download/Codex-Antigravity-Unified-macOS.zip)** · [查看版本说明](https://github.com/1789984734/ai-boot-animations/releases/latest)
 
-主程序支持 **macOS 13 或更新版本**，包含 Apple 芯片和 Intel 两种架构。请先安装你要使用的 Codex 或 Antigravity 桌面应用。
+二合一版现仅面向搭载 **Apple 芯片（M 系列）** 的 Mac 构建。主程序需要 **macOS 13 或更新版本**。请先安装你要使用的 Codex 或 Antigravity 桌面应用。
 
 1. 解压 ZIP，将 `CodexAntigravityBootAnimation.app` 拖入「应用程序」并打开。
 2. 设置窗口会自动出现，也可以从菜单栏的动画图标打开「设置…」。窗口底部显示当前版本号。
@@ -15,9 +15,9 @@
 应用采用临时签名，未经 Apple 公证。确认来源后，如果 macOS 提示无法验证开发者，请关闭提示，再到「系统设置 → 隐私与安全性」选择「仍要打开」。[首次打开与旧版迁移说明](combined/README.txt)
 
 <details>
-<summary>为什么 v1.0.3 的下载包有约 67 MB？</summary>
+<summary>Apple 芯片版的 ZIP 里包含什么？</summary>
 
-通用包为 Apple 芯片和 Intel Mac 各带了一份 Steam 下载器，每份都包含 .NET 10 运行时和相关依赖。两份下载器压缩后合计约 66.56 MB，占 ZIP 的 98.9%。因此，无需另装 .NET 或 Steam 桌面客户端就能下载壁纸。包里没有内置视频。
+Apple 芯片版的 ZIP 约 10 MB，包含 arm64 主程序、同架构的 Steam 下载器、源码和许可证。下载器自带经过部分裁剪的 .NET 10 运行时，保留完整的 SteamKit2 和 protobuf-net 库，无需另装 .NET 或 Steam 桌面客户端。包里没有内置视频。
 
 </details>
 
@@ -49,6 +49,12 @@
 - 默认将 Steam 会话保存在 macOS 钥匙串。会话有效时，下次粘贴链接即可一键导入。
 - 勾选「不保存 Steam 登录」后，应用会记住这个选择。每次下载时临时登录，跳过已有会话，也不保存新会话。
 - 取消勾选后可恢复使用原会话。要删除已保存的会话，请先取消勾选，再点「清除 Steam 登录」。
+
+### 下载失败时
+
+导入窗口会显示失败阶段和原因，例如登录验证超时、获取清单时被拒绝或写入文件失败。若有 HTTP 或 Steam 错误码，提示中也会显示。读取本地会话失败时，已保存的登录会保留。
+
+点「复制诊断信息」可以只复制本次导入的记录。应用在本机的 `~/Library/Logs/CodexAntigravityBootAnimation.SteamWorkshop.log` 中记录时间、耗时、登录方式、阶段和结果，文件达到 256 KiB 后重新开始记录。诊断中不含账号、密码、验证码、令牌、二维码、作品链接或文件路径，也不会自动上传。
 
 ### 下载与播放的安全检查
 
@@ -89,4 +95,4 @@ A macOS menu-bar app that plays muted, looping video backgrounds inside Codex an
 
 When you switch wallpapers, the app waits for the first frame, then crossfades over 0.5 seconds. If loading fails, the current wallpaper stays in place. The app checks for self-contained MP4 video, restricts Workshop download sources and file sizes, and lets you sign in to Steam without saving the session.
 
-[Download the universal macOS build](https://github.com/1789984734/ai-boot-animations/releases/latest/download/Codex-Antigravity-Unified-macOS.zip)
+The unified app targets Apple silicon (arm64) and requires macOS 13 or later. [Download the latest macOS build](https://github.com/1789984734/ai-boot-animations/releases/latest/download/Codex-Antigravity-Unified-macOS.zip)
