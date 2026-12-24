@@ -14,7 +14,7 @@ zmodload zsh/system
 touch "$cache/build.lock"
 zsystem flock -t 240 "$cache/build.lock"
 
-fingerprint=$(cat "$0" "$workshop_dir/depot-downloader.patch" | shasum -a 256 | cut -d ' ' -f 1)
+fingerprint=$(cat "$0" "$workshop_dir/depot-downloader.patch" "$workshop_dir/WorkshopPolicy.cs" | shasum -a 256 | cut -d ' ' -f 1)
 payload="$cache/$fingerprint"
 stage=$(mktemp -d "$cache/stage.XXXXXXXX")
 trap 'rm -rf "$stage"' EXIT
@@ -55,6 +55,7 @@ build_payload() {
   print -r -- "$depot_sha  $archive" | shasum -a 256 -c
   tar -xzf "$archive" -C "$source_dir" --strip-components 1
   (cd "$source_dir" && patch -s -p1 < "$workshop_dir/depot-downloader.patch")
+  cp "$workshop_dir/WorkshopPolicy.cs" "$source_dir/DepotDownloader/"
   tar --format ustar --uid 0 --gid 0 --uname root --gname root --no-mac-metadata \
     -czf "$stage/payload/DepotDownloader-source.tar.gz" -C "$stage" DepotDownloader
   cp "$source_dir/LICENSE" "$stage/payload/DepotDownloader-LICENSE"

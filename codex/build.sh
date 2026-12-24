@@ -17,7 +17,7 @@ rm -rf "$APP"; mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 WORKSHOP=../workshop
 TMPB=$(mktemp -d)
 for ARCH in arm64 x86_64; do
-  swiftc -O -target $ARCH-apple-macos13 -o "$TMPB/$ARCH" Sources/main.swift ../macos/AnimationPlayback.swift \
+  swiftc -O -target $ARCH-apple-macos13 -o "$TMPB/$ARCH" Sources/main.swift ../macos/{AnimationPlayback,LocalMP4}.swift \
     "$WORKSHOP/SteamWorkshop.swift" "$WORKSHOP/SteamWorkshopSheet.swift" \
     -framework AppKit -framework AVFoundation -framework Security 2> >(grep -v -E 'deprecated|^\s*(\||`|[0-9]+ \|)' >&2)
 done

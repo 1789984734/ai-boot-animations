@@ -254,7 +254,11 @@ final class DownloadedWallpaperSheet: NSWindowController, NSTableViewDataSource,
         do {
             let url = try app.wallpaperLibrary.existingURL(for: wallpaper)
             stopPreview()
-            let item = AVPlayerItem(url: url)
+            guard let video = LocalMP4(url) else {
+                feedback.stringValue = "未通过本地 MP4 安全检查，无法预览。"
+                return
+            }
+            let item = AVPlayerItem(asset: video.asset)
             let player = AVPlayer(playerItem: item)
             player.isMuted = true
             playerView.player = player

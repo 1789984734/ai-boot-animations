@@ -1,9 +1,11 @@
 import Foundation
 import Security
+import Darwin
 
 enum SteamWorkshopError: LocalizedError {
     case invalidLink, unavailableItem, wrongApp, notVideo, noVideo
     case downloaderUnavailable, loginFailed, sessionExpired, noLicense, downloadFailed
+    case limitExceeded, blockedSource, unsafeFile
     case keychain(OSStatus)
 
     var errorDescription: String? {
@@ -18,8 +20,25 @@ enum SteamWorkshopError: LocalizedError {
         case .sessionExpired: return "已保存的 Steam 登录已失效，请重新登录。"
         case .noLicense: return "该 Steam 账号无法访问 Wallpaper Engine。请使用已购买它的账号。"
         case .downloadFailed: return "Steam 下载未完成。请检查网络并重试。"
+        case .limitExceeded: return "超过导入限制。每次最多 16 个匹配文件、合计 2 GiB，每份 JSON 最多 1 MiB。"
+        case .blockedSource: return "已阻止不受信任的下载地址或重定向。"
+        case .unsafeFile: return "文件未通过安全检查。请选择不引用其他文件或网络资源的独立 MP4。"
         case .keychain: return "无法访问 macOS 钥匙串中的 Steam 会话。"
         }
+    }
+}
+
+private enum WorkshopLimits {
+    static let files = 16
+    static let bytes: Int64 = 2 * 1024 * 1024 * 1024
+    static let json = 1024 * 1024
+}
+
+private final class WorkshopAPIDelegate: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
     }
 }
 
@@ -40,7 +59,8 @@ struct SteamWorkshopItem: Decodable {
 
     static func id(from input: String) -> UInt64? {
         let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let link = URLComponents(string: text), link.user == nil, link.password == nil else { return nil }
+        guard text.utf8.count <= 4096, let link = URLComponents(string: text),
+              link.user == nil, link.password == nil, link.port == nil else { return nil }
         let path = link.path.split(separator: "/").map { $0.lowercased() }
         let value: String
         switch (link.scheme?.lowercased(), link.host?.lowercased()) {
@@ -65,9 +85,19 @@ struct SteamWorkshopItem: Decodable {
         request.httpMethod = "POST"
         request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
         request.httpBody = Data("itemcount=1&publishedfileids%5B0%5D=\(id)".utf8)
-        let (data, response) = try await URLSession.shared.data(for: request)
-        guard (response as? HTTPURLResponse)?.statusCode == 200,
-              let item = try? JSONDecoder().decode(Response.self, from: data).response.publishedfiledetails.first,
+        let session = URLSession(configuration: .ephemeral, delegate: WorkshopAPIDelegate(), delegateQueue: nil)
+        defer { session.invalidateAndCancel() }
+        let (bytes, response) = try await session.bytes(for: request)
+        guard let http = response as? HTTPURLResponse, http.url == api,
+              !(300..<400).contains(http.statusCode) else { throw SteamWorkshopError.blockedSource }
+        guard http.statusCode == 200 else { throw SteamWorkshopError.unavailableItem }
+        guard http.expectedContentLength <= WorkshopLimits.json else { throw SteamWorkshopError.limitExceeded }
+        var data = Data()
+        for try await byte in bytes {
+            guard data.count < WorkshopLimits.json else { throw SteamWorkshopError.limitExceeded }
+            data.append(byte)
+        }
+        guard let item = try? JSONDecoder().decode(Response.self, from: data).response.publishedfiledetails.first,
               item.result == 1, item.publishedfileid == String(id) else { throw SteamWorkshopError.unavailableItem }
         guard item.consumer_app_id == appID else { throw SteamWorkshopError.wrongApp }
         guard item.tags?.contains(where: { $0.tag.lowercased() == "video" }) == true else {
@@ -215,10 +245,12 @@ final class SteamWorkshopDownloader {
                 try send(password)
                 passwordProvided = true
             case "WORKSHOP_QR" where account == nil:
-                if fields.count == 2, let url = URL(string: fields[1]), url.scheme == "https",
-                   url.host == "s.team" || url.host == "steamcommunity.com" {
-                    progress(.qr(url))
+                guard fields.count == 2, let url = URL(string: fields[1]), url.scheme == "https",
+                      url.user == nil, url.password == nil, url.port == nil,
+                      url.host == "s.team" || url.host == "steamcommunity.com" else {
+                    throw SteamWorkshopError.blockedSource
                 }
+                progress(.qr(url))
             case "WORKSHOP_APPROVAL" where account == nil: progress(.approval)
             case "WORKSHOP_CODE" where account == nil:
                 progress(.code(email: fields.dropFirst().first == "email", retry: fields.count == 3))
@@ -231,6 +263,9 @@ final class SteamWorkshopDownloader {
             case "WORKSHOP_SESSION_EXPIRED": throw SteamWorkshopError.sessionExpired
             case "WORKSHOP_AUTH_FAILED": throw SteamWorkshopError.loginFailed
             case "WORKSHOP_NO_LICENSE": throw SteamWorkshopError.noLicense
+            case "WORKSHOP_LIMIT": throw SteamWorkshopError.limitExceeded
+            case "WORKSHOP_BLOCKED": throw SteamWorkshopError.blockedSource
+            case "WORKSHOP_UNSAFE_FILE": throw SteamWorkshopError.unsafeFile
             default: break
             }
         }
@@ -256,15 +291,17 @@ final class SteamWorkshopImporter {
         self.helper = helper ?? bundle.bundleURL.appendingPathComponent("Contents/Helpers/\(executable)")
     }
 
-    func importVideo(link: String, login: SteamWorkshopLogin, progress: (SteamWorkshopProgress) -> Void) async throws
+    func importVideo(link: String, login: SteamWorkshopLogin, remember: Bool,
+                     progress: (SteamWorkshopProgress) -> Void) async throws
         -> (video: URL, savedSession: Bool) {
+        if !remember, case .saved = login { throw SteamWorkshopError.loginFailed }
         guard let id = SteamWorkshopItem.id(from: link) else { throw SteamWorkshopError.invalidLink }
         progress(.checking)
         let item = try await SteamWorkshopItem.fetch(id)
         let folder = videoDirectory.appendingPathComponent("\(id)-\(item.time_updated ?? 0)", isDirectory: true)
         if let cached = try? SteamWorkshopVideo.file(in: folder), await canPlayLoopVideo(cached) {
             try Task.checkCancellation()
-            return (cached, true)
+            return (cached, remember)
         }
         guard FileManager.default.isExecutableFile(atPath: helper.path) else {
             throw SteamWorkshopError.downloaderUnavailable
@@ -275,11 +312,12 @@ final class SteamWorkshopImporter {
         defer { try? FileManager.default.removeItem(at: job) }
         let accountFile = job.appendingPathComponent("account.config")
         if case .saved(let session) = login { try session.configuration.write(to: accountFile, options: .atomic) }
-        let parts = try await download(id: id, login: login, in: job, progress: progress)
-        guard await canPlayLoopVideo(parts.video) else { throw SteamWorkshopError.noVideo }
+        let parts = try await download(id: id, login: login, remember: remember, in: job, progress: progress)
+        guard await canPlayLoopVideo(parts.video) else { throw SteamWorkshopError.unsafeFile }
         try Task.checkCancellation()
         let target = try await SteamWorkshopVideo.install(parts.video, in: folder)
         try Task.checkCancellation()
+        guard remember else { return (target, false) }
         var saved = true
         do {
             let data = try Data(contentsOf: accountFile)
@@ -288,14 +326,15 @@ final class SteamWorkshopImporter {
         return (target, saved)
     }
 
-    private func download(id: UInt64, login: SteamWorkshopLogin, in job: URL,
+    private func download(id: UInt64, login: SteamWorkshopLogin, remember: Bool, in job: URL,
                           progress: (SteamWorkshopProgress) -> Void) async throws -> (video: URL, account: String) {
         let files = job.appendingPathComponent("files.txt")
         let destination = job.appendingPathComponent("video", isDirectory: true)
         try "regex:(^|[\\\\/])project\\.json$\nregex:\\.mp4$\n".write(to: files, atomically: true, encoding: .utf8)
-        let args = ["-app", String(SteamWorkshopItem.appID), "-pubfile", String(id),
-                    "-dir", destination.path, "-filelist", files.path, "-remember-password",
+        var args = ["-app", String(SteamWorkshopItem.appID), "-pubfile", String(id),
+                    "-dir", destination.path, "-filelist", files.path,
                     "-loginid", String(UInt32.random(in: 1...UInt32.max))]
+        if remember { args.append("-remember-password") }
         progress(.signingIn)
         do {
             let account = try await downloader.run(helper: helper, args: args, in: job, login: login, progress: progress)
@@ -317,40 +356,94 @@ enum SteamWorkshopVideo {
         appSupport.appendingPathComponent("WorkshopVideos", isDirectory: true)
     }
 
-    static func file(in folder: URL) throws -> URL {
-        let project = folder.appendingPathComponent("project.json")
-        if FileManager.default.fileExists(atPath: project.path) {
-            let data = try Data(contentsOf: project)
+    static func file(in directory: URL) throws -> URL {
+        let folder = try checkedDirectory(directory)
+        let items = try checkedFiles(in: folder)
+        let videos = items.filter { $0.pathExtension.lowercased() == "mp4" }
+        if let manifest = items.first(where: { $0.path.lowercased() == folder.path.lowercased() + "/project.json" }) {
+            let handle = try openFile(manifest)
+            defer { try? handle.close() }
+            let data = try handle.read(upToCount: WorkshopLimits.json + 1) ?? Data()
+            guard data.count <= WorkshopLimits.json else { throw SteamWorkshopError.limitExceeded }
             guard let project = try? JSONDecoder().decode(Project.self, from: data),
                   project.type.lowercased() == "video" else { throw SteamWorkshopError.notVideo }
             let relative = project.file.replacingOccurrences(of: "\\", with: "/")
-            let root = folder.resolvingSymlinksInPath()
-            let candidate = root.appendingPathComponent(relative).standardizedFileURL.resolvingSymlinksInPath()
-            guard candidate.path.hasPrefix(root.path + "/"), isMP4(candidate) else { throw SteamWorkshopError.noVideo }
-            return candidate
+            let matches = videos.filter { $0.path.lowercased() == (folder.path + "/" + relative).lowercased() }
+            guard matches.count == 1 else { throw SteamWorkshopError.unsafeFile }
+            return matches[0]
         }
-        let videos = try (FileManager.default.contentsOfDirectory(at: folder,
-            includingPropertiesForKeys: [.isRegularFileKey], options: .skipsHiddenFiles)).filter(isMP4)
         guard videos.count == 1 else { throw SteamWorkshopError.noVideo }
         return videos[0]
+    }
+
+    private static func checkedFiles(in folder: URL) throws -> [URL] {
+        var failed = false
+        guard let entries = FileManager.default.enumerator(at: folder, includingPropertiesForKeys: nil,
+            errorHandler: { _, _ in failed = true; return false }) else { throw SteamWorkshopError.unsafeFile }
+        var files: [URL] = []
+        var remaining = WorkshopLimits.bytes
+        for case let url as URL in entries {
+            var info = stat()
+            guard lstat(url.path, &info) == 0 else { throw SteamWorkshopError.unsafeFile }
+            if info.st_mode & S_IFMT == S_IFDIR {
+                if url.path == folder.path + "/.DepotDownloader" { entries.skipDescendants() }
+                continue
+            }
+            let isProject = url.lastPathComponent.lowercased() == "project.json"
+            guard info.st_mode & S_IFMT == S_IFREG, isProject || url.pathExtension.lowercased() == "mp4"
+                else { throw SteamWorkshopError.unsafeFile }
+            let handle = try openFile(url)
+            defer { try? handle.close() }
+            guard fstat(handle.fileDescriptor, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+                  info.st_nlink == 1, info.st_size >= 0,
+                  fchmod(handle.fileDescriptor, 0o600) == 0 else { throw SteamWorkshopError.unsafeFile }
+            guard files.count < WorkshopLimits.files, info.st_size <= remaining,
+                  !isProject || info.st_size <= WorkshopLimits.json else { throw SteamWorkshopError.limitExceeded }
+            remaining -= info.st_size
+            files.append(url)
+        }
+        guard !failed else { throw SteamWorkshopError.unsafeFile }
+        return files
+    }
+
+    private static func checkedDirectory(_ folder: URL) throws -> URL {
+        for directory in [folder.deletingLastPathComponent(), folder] {
+            var info = stat()
+            guard lstat(directory.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR else {
+                throw SteamWorkshopError.unsafeFile
+            }
+        }
+        // 枚举和 O_NOFOLLOW_ANY 都需要真实路径，macOS 的 /var 实际指向 /private/var。
+        guard let path = realpath(folder.path, nil) else { throw SteamWorkshopError.unsafeFile }
+        defer { free(path) }
+        return URL(fileURLWithPath: String(cString: path), isDirectory: true)
+    }
+
+    private static func openFile(_ url: URL) throws -> FileHandle {
+        let fd = open(url.path, O_RDONLY | O_NOFOLLOW_ANY | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { throw SteamWorkshopError.unsafeFile }
+        return FileHandle(fileDescriptor: fd, closeOnDealloc: true)
     }
 
     static func install(_ source: URL, in folder: URL) async throws -> URL {
         try await Task.detached(priority: .utility) {
             let files = FileManager.default
+            let root = folder.deletingLastPathComponent()
+            try files.createDirectory(at: root, withIntermediateDirectories: true)
+            _ = try checkedDirectory(root)
             try files.createDirectory(at: folder, withIntermediateDirectories: true)
-            let target = folder.appendingPathComponent(source.lastPathComponent)
-            if files.fileExists(atPath: target.path) {
-                _ = try files.replaceItemAt(target, withItemAt: source)
+            let target = try checkedDirectory(folder).appendingPathComponent(source.lastPathComponent)
+            var info = stat()
+            if lstat(target.path, &info) == 0 {
+                guard info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1 else { throw SteamWorkshopError.unsafeFile }
+                _ = try files.replaceItemAt(target, withItemAt: source, options: .usingNewMetadataOnly)
             } else {
                 try files.moveItem(at: source, to: target)
             }
+            let handle = try openFile(target)
+            defer { try? handle.close() }
+            guard fchmod(handle.fileDescriptor, 0o600) == 0 else { throw SteamWorkshopError.unsafeFile }
             return target
         }.value
-    }
-
-    private static func isMP4(_ url: URL) -> Bool {
-        url.pathExtension.lowercased() == "mp4"
-            && (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
     }
 }

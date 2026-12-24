@@ -11,6 +11,10 @@ Codex 与 Antigravity 动画合并版
 
 Steam 导入支持 Wallpaper Engine 的视频壁纸作品链接。首次用已购买 Wallpaper Engine 的 Steam 账号扫码或用账号密码登录。账号、密码和 Steam Guard 验证码都支持 ⌘V。下载组件已随应用打包，Mac 无需安装 Steam 桌面客户端。
 
+默认在 macOS 钥匙串中保存 Steam 会话。勾选「不保存 Steam 登录」后，后续下载将使用临时登录，已有会话保留且不参与下载。取消勾选后可恢复使用或点「清除 Steam 登录」删除它。
+
+每次导入最多 16 个匹配文件（MP4 和 project.json），总计不超过 2 GiB，每份 JSON 最多 1 MiB。下载器只允许指定的 Steam HTTPS 来源，拒绝重定向，移除下载文件的执行权限。导入、缩略图和播放仅支持不引用外部资源的独立 MP4。
+
 Steam 下载器随包提供 .NET 10。系统支持范围见微软说明。https://github.com/dotnet/core/blob/main/release-notes/10.0/supported-os.md
 
 更新或从独立版切换

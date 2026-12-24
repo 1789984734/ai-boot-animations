@@ -186,7 +186,7 @@ final class CombinedSettingsWindow: NSWindowController {
             if playable {
                 _ = self.setBackground(url.path, for: selected)
             } else {
-                self.showMessage("请选择包含视频画面且可播放的 MP4 文件。")
+                self.showMessage("请选择可播放且不引用其他文件或网络资源的独立 MP4。")
             }
         }
     }

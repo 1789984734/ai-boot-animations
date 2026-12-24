@@ -13,7 +13,7 @@ mkdir -p "$app/Contents/MacOS" "$resources"
 
 for arch in arm64 x86_64; do
   swiftc -O -target "$arch-apple-macos13" -o "$stage/$arch" \
-    Sources/*.swift ../macos/AnimationPlayback.swift ../workshop/SteamWorkshop{,Sheet}.swift \
+    Sources/*.swift ../macos/{AnimationPlayback,LocalMP4}.swift ../workshop/SteamWorkshop{,Sheet}.swift \
     -framework AppKit -framework AVFoundation -framework AVKit -framework Security
 done
 lipo -create "$stage/arm64" "$stage/x86_64" -output "$app/Contents/MacOS/$name"
@@ -21,8 +21,8 @@ lipo -create "$stage/arm64" "$stage/x86_64" -output "$app/Contents/MacOS/$name"
 cp ../LICENSE "$resources/"
 tar --format ustar --uid 0 --gid 0 --uname root --gname root --no-mac-metadata \
   -czf "$resources/$name-source.tar.gz" -C .. \
-  LICENSE combined/Sources combined/build.sh combined/README.txt macos/AnimationPlayback.swift \
-  workshop/SteamWorkshop.swift workshop/SteamWorkshopSheet.swift workshop/build-helper.sh workshop/depot-downloader.patch
+  LICENSE combined/Sources combined/build.sh combined/README.txt macos/AnimationPlayback.swift macos/LocalMP4.swift \
+  workshop/SteamWorkshop.swift workshop/SteamWorkshopSheet.swift workshop/build-helper.sh workshop/depot-downloader.patch workshop/WorkshopPolicy.cs
 
 cat > "$app/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -33,7 +33,7 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
   <key>CFBundleName</key><string>Codex 与 Antigravity 动画</string>
   <key>CFBundleExecutable</key><string>CodexAntigravityBootAnimation</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>1.0.2</string>
+  <key>CFBundleShortVersionString</key><string>1.0.3</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>LSUIElement</key><true/>
 </dict>
