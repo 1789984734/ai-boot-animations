@@ -75,7 +75,7 @@ Apple 芯片版的 ZIP 约 10 MB，包含 arm64 主程序、同架构的 Steam �
 
 ## GitHub Actions 构建与发布
 
-本项目只在 GitHub Actions 上构建（`macos-14` Apple 芯片运行器），本地不需要安装 .NET SDK，也不运行构建脚本。所有构建产物均不含内置视频。
+本项目只在 GitHub Actions 上构建（`macos-15` Apple 芯片运行器），本地不需要安装 .NET SDK，也不运行构建脚本。所有构建产物均不含内置视频。
 
 - **推送到 `main`**：自动触发构建，在该次运行的 Actions **Artifacts** 中提供 `Codex-Antigravity-Unified-macOS.zip`（保留 30 天），不改动现有 Release。
 - **手动触发**：在 GitHub 仓库「Actions → macos-unified → Run workflow」运行。填写 `release_tag`（如 `v1.0.5`）会把 ZIP 发布（或覆盖更新）到对应 Release；留空则只生成 Actions 产物。
