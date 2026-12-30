@@ -1,0 +1,68 @@
+name: macos-unified
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: '发布到的 Release 标签（如 v1.0.5；留空则只上传 Actions 构建产物）'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-14
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 解析发布标签与版本号
+        shell: bash
+        run: |
+          tag="${{ inputs.release_tag }}"
+          if [[ -z "$tag" && "$GITHUB_REF" == refs/tags/* ]]; then
+            tag="$GITHUB_REF_NAME"
+          fi
+          echo "RELEASE_TAG=$tag" >> "$GITHUB_ENV"
+          if [[ -n "$tag" ]]; then
+            echo "APP_VERSION=${tag#v}" >> "$GITHUB_ENV"
+          fi
+
+      - name: 构建并打包（不含内置视频）
+        run: |
+          zsh combined/build.sh
+          ditto -c -k --sequesterRsrc --keepParent \
+            combined/build/CodexAntigravityBootAnimation.app \
+            Codex-Antigravity-Unified-macOS.zip
+          lipo -archs combined/build/CodexAntigravityBootAnimation.app/Contents/MacOS/CodexAntigravityBootAnimation
+          codesign --verify --deep --strict --verbose=2 combined/build/CodexAntigravityBootAnimation.app
+          if unzip -l Codex-Antigravity-Unified-macOS.zip | grep -q '\.mp4'; then
+            echo "压缩包内不应包含 MP4 视频" >&2
+            exit 1
+          fi
+
+      - name: 上传构建产物（Artifacts）
+        uses: actions/upload-artifact@v4
+        with:
+          name: Codex-Antigravity-Unified-macOS
+          path: Codex-Antigravity-Unified-macOS.zip
+          retention-days: 30
+
+      - name: 发布到 GitHub Release
+        if: env.RELEASE_TAG != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          if gh release view "$RELEASE_TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" Codex-Antigravity-Unified-macOS.zip \
+              --repo "${{ github.repository }}" --clobber
+          else
+            gh release create "$RELEASE_TAG" Codex-Antigravity-Unified-macOS.zip \
+              --repo "${{ github.repository }}" --target "$GITHUB_SHA" --generate-notes \
+              --title "Codex 与 Antigravity macOS 二合一版 $RELEASE_TAG（Apple 芯片）" --latest
+          fi

@@ -73,17 +73,13 @@ Apple 芯片版的 ZIP 约 10 MB，包含 arm64 主程序、同架构的 Steam �
 
 可以把壁纸应用到 Codex、Antigravity 或两者，也可以移到废纸篓。移除正在使用的壁纸时，对应应用的循环背景也会清除。
 
-## 从源码构建
+## GitHub Actions 构建与发布
 
-需要 Xcode 命令行工具。首次构建会自动下载用于编译 Steam 下载器的 .NET SDK。
+本项目只在 GitHub Actions 上构建（`macos-14` Apple 芯片运行器），本地不需要安装 .NET SDK，也不运行构建脚本。所有构建产物均不含内置视频。
 
-```sh
-git clone https://github.com/1789984734/ai-boot-animations.git
-cd ai-boot-animations
-zsh combined/build.sh
-```
-
-构建结果位于 `combined/build/CodexAntigravityBootAnimation.app`。
+- **推送到 `main`**：自动触发构建，在该次运行的 Actions **Artifacts** 中提供 `Codex-Antigravity-Unified-macOS.zip`（保留 30 天），不改动现有 Release。
+- **手动触发**：在 GitHub 仓库「Actions → macos-unified → Run workflow」运行。填写 `release_tag`（如 `v1.0.5`）会把 ZIP 发布（或覆盖更新）到对应 Release；留空则只生成 Actions 产物。
+- **推送标签发布**：推送 `v*` 标签（如 `git push origin v1.0.5`）会自动构建并把 `Codex-Antigravity-Unified-macOS.zip` 上传到该标签的 Release（不存在则新建并标记为 Latest）。App 内版本号取自标签去掉 `v` 后的部分。
 
 ## 来源与授权
 
