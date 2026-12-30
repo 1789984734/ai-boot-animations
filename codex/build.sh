@@ -1,13 +1,13 @@
 #!/bin/zsh
 # 编译并打包成 build/GPTBootAnimation.app
-# 用法：./build.sh                      用仓库自带的动画（assets/intro.mp4 + assets/loop.mp4）
-#       ./build.sh 开屏.mp4 循环.mp4     换成你自己的动画（开屏片尾要能接上循环片头）
-#       ./build.sh 开屏.mp4 循环.mp4 音轨  另配一条音轨到开屏画面上（需要 ffmpeg）
+# 用法：./build.sh 开屏.mp4 循环.mp4        用指定的动画打包（仓库不自带视频；开屏片尾要能接上循环片头）
+#       ./build.sh 开屏.mp4 循环.mp4 音轨   另配一条音轨到开屏画面上（需要 ffmpeg）
 set -e
 cd "${0:A:h}"
-INTRO="${1:-assets/intro.mp4}"
-LOOP="${2:-assets/loop.mp4}"
+INTRO="${1:-}"
+LOOP="${2:-}"
 AUDIO="${3:-}"
+[[ -n "$INTRO" && -n "$LOOP" ]] || { echo "用法：./build.sh 开屏.mp4 循环.mp4 [音轨]（仓库不自带视频，请指定 MP4 路径）"; exit 1; }
 [[ -f "$INTRO" && -f "$LOOP" ]] || { echo "找不到视频：$INTRO / $LOOP"; exit 1; }
 command -v swiftc >/dev/null || { echo "需要先装 Xcode 命令行工具：xcode-select --install"; exit 1; }
 

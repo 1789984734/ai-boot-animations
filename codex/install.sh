@@ -1,11 +1,11 @@
 #!/bin/zsh
 # 编译 → 装到 ~/Applications → 设为登录自动启动 → 弹出设置窗口
 # 不会修改 ChatGPT.app 的任何文件
-# 在源码目录里运行会现场编译；在 Release 压缩包里运行（旁边有编好的 .app）就直接装
+# 在源码目录里运行会现场编译（需传入 开屏.mp4 循环.mp4）；在 Release 压缩包里运行（旁边有编好的 .app）就直接装
 set -e
 cd "${0:A:h}"
 if [[ -f Sources/main.swift ]]; then
-  ./build.sh
+  ./build.sh "$@"
   SRC_APP=build/GPTBootAnimation.app
 else
   SRC_APP=GPTBootAnimation.app

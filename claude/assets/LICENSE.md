@@ -1,6 +1,6 @@
 # 动画素材授权 / Animation assets license
 
-`assets/intro.mp4`、`assets/loop.mp4` 和 `docs/preview.jpg`：
+`docs/preview.jpg`（仓库已不再附带 MP4 视频）：
 
 - **分镜、动作与剪辑**由 wynneceles 设计；画面用 Seedance 生成。
 - **角色形象**是网上广泛流传的「克劳德」拟人形象，并非本仓库作者原创，著作权归原设计者。

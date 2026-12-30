@@ -1,6 +1,6 @@
 # 动画素材授权 / Animation assets license
 
-`assets/intro.mp4`、`assets/loop.mp4` 和 `docs/preview.jpg`：
+`docs/preview.jpg`（仓库已不再附带 MP4 视频）：
 
 - **分镜、动作与剪辑**由 wynneceles 设计；画面用即梦（Seedance 模型）生成，开场线稿动画为本机渲染。
 - **角色形象**是网上流传的 Gemini 拟人形象（芥末泥，双剑少女），并非本仓库作者原创，著作权归原设计者。
