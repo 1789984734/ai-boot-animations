@@ -259,6 +259,10 @@ final class DownloadedWallpaperSheet: NSWindowController, NSTableViewDataSource,
                 return
             }
             let item = AVPlayerItem(asset: video.asset)
+            let scale = playerView.window?.screen?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
+            item.preferredMaximumResolution = CGSize(width: max(64, playerView.bounds.width * scale),
+                                                     height: max(64, playerView.bounds.height * scale))
+            for track in item.tracks where track.assetTrack?.mediaType == .audio { track.isEnabled = false }
             let player = AVPlayer(playerItem: item)
             player.isMuted = true
             playerView.player = player

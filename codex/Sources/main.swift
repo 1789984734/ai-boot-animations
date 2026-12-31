@@ -196,6 +196,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var waiting: Timer?
     var settings: SettingsWindow?
     var cache: TimelineCache?
+    private var configSaveTimer: Timer?
     /// 只拼这次要放的那一条（开屏+循环 或 只循环），另一条用到时再现场拼短的
     func ensureCache(withIntro: Bool) -> TimelineCache {
         if let c = cache { return c }
@@ -363,10 +364,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func update(_ change: (inout Config) -> Void) {
-        change(&config); config.save(); show?.apply(config)
+        change(&config)
+        show?.apply(config)
+        configSaveTimer?.invalidate()
+        let t = Timer(timeInterval: 0.35, repeats: false) { [weak self] _ in self?.flushConfigSave() }
+        configSaveTimer = t
+        RunLoop.main.add(t, forMode: .common)
+    }
+
+    private func flushConfigSave() {
+        configSaveTimer?.invalidate()
+        configSaveTimer = nil
+        config.save()
+    }
+
+    func applicationWillTerminate(_ n: Notification) {
+        flushConfigSave()
     }
 
     func setLoopVideo(_ path: String?) -> Bool {
+        configSaveTimer?.invalidate()
+        configSaveTimer = nil
         var updated = config
         updated.loopVideoPath = path
         guard updated.save() else { return false }
@@ -444,14 +462,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // 等主窗口出现，最多 30 秒
         let pid = app.processIdentifier, deadline = Date().addingTimeInterval(30)
         waiting?.invalidate()
-        waiting = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] timer in
-            guard let self else { timer.invalidate(); return }
+        scheduleWindowWait(app, pid: pid, withIntro: withIntro, deadline: deadline, delay: 0.1)
+    }
+
+    private func scheduleWindowWait(_ app: NSRunningApplication, pid: pid_t, withIntro: Bool, deadline: Date, delay: TimeInterval) {
+        let timer = Timer(timeInterval: delay, repeats: false) { [weak self] _ in
+            guard let self else { return }
             if let t = findTargetWindow(pid: pid) {
-                timer.invalidate(); self.start(pid: pid, target: t, withIntro: withIntro, exitWhenDone: false)
+                self.waiting = nil
+                self.start(pid: pid, target: t, withIntro: withIntro, exitWhenDone: false)
             } else if Date() > deadline || app.isTerminated {
-                timer.invalidate(); self.releaseIfIdle(); log("等不到 ChatGPT 主窗口，放弃这次")
+                self.waiting = nil
+                self.releaseIfIdle(); log("等不到 ChatGPT 主窗口，放弃这次")
+            } else {
+                self.scheduleWindowWait(app, pid: pid, withIntro: withIntro, deadline: deadline, delay: min(0.5, delay * 1.5))
             }
         }
+        timer.tolerance = min(0.1, delay * 0.1)
+        waiting = timer
+        RunLoop.main.add(timer, forMode: .common)
     }
 
     @objc func appTerminated(_ n: Notification) {

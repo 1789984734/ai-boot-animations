@@ -76,7 +76,8 @@ final class DownloadedWallpaperStills {
         while !pending.isEmpty, !Task.isCancelled {
             let request = pending.removeFirst()
             current = request
-            let image = await makeImage(for: request)
+            let asset = await Task.detached(priority: .userInitiated) { LocalMP4(request.wallpaper.url)?.asset }.value
+            let image = await makeImage(for: request, asset: asset)
             current = nil
             guard !Task.isCancelled else { return }
             let cached: CachedImage = image.map(CachedImage.image) ?? .unavailable
@@ -88,8 +89,8 @@ final class DownloadedWallpaperStills {
         }
     }
 
-    private func makeImage(for request: Request) async -> NSImage? {
-        guard let asset = LocalMP4(request.wallpaper.url)?.asset else { return nil }
+    private func makeImage(for request: Request, asset: AVURLAsset?) async -> NSImage? {
+        guard let asset else { return nil }
         let duration = (try? await asset.load(.duration))?.seconds ?? 0
         guard !Task.isCancelled else { return nil }
 

@@ -111,21 +111,36 @@ struct Subtitle: Codable { var text: String; var start: Double; var end: Double 
 let logURL = FileManager.default.homeDirectoryForCurrentUser
     .appendingPathComponent("Library/Logs/AntigravityBootAnimation.log")
 
+private enum LogWriter {
+    static let queue = DispatchQueue(label: "boot-animation.log", qos: .utility)
+    static let formatter: DateFormatter = {
+        let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS"; return f
+    }()
+}
+
 func log(_ msg: String) {
-    let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS"
-    let line = "\(f.string(from: Date())) \(msg)\n"
-    if let h = try? FileHandle(forWritingTo: logURL) {
-        h.seekToEndOfFile(); h.write(line.data(using: .utf8)!); try? h.close()
-    } else {
-        try? line.data(using: .utf8)!.write(to: logURL)
+    LogWriter.queue.async {
+        let data = Data("\(LogWriter.formatter.string(from: Date())) \(msg)\n".utf8)
+        let fd = open(logURL.path, O_WRONLY | O_CREAT | O_APPEND, 0o644)
+        guard fd >= 0 else { return }
+        defer { Darwin.close(fd) }
+        data.withUnsafeBytes { raw in
+            var offset = 0
+            while offset < raw.count {
+                let n = Darwin.write(fd, raw.baseAddress!.advanced(by: offset), raw.count - offset)
+                if n > 0 { offset += n }
+                else if n < 0 && errno == EINTR { continue }
+                else { break }
+            }
+        }
     }
 }
 
 // MARK: - 找 Antigravity 的主窗口（只读位置、PID、层级，不读标题，不需要任何授权）
 
-struct TargetWindow { let number: Int; let cocoaFrame: NSRect; let coveredByOtherApp: Bool }
+struct TargetWindow { let number: Int; let cocoaFrame: NSRect; let coveredByOtherApp: Bool; let overlayOccluded: Bool }
 
-func findTargetWindow(pid: pid_t) -> TargetWindow? {
+func findTargetWindow(pid: pid_t, overlayNumber: Int? = nil) -> TargetWindow? {
     guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
                                                 kCGNullWindowID) as? [[String: Any]] else { return nil }
     var best: (Int, CGRect)?
@@ -153,10 +168,26 @@ func findTargetWindow(pid: pid_t) -> TargetWindow? {
             covered = true; break
         }
     }
+    // NSWindow.occlusionState 在部分系统版本恒不含 .visible，用同一份快照里排在浮层前面的不透明窗口判断（排除本程序自己的浮层窗口）
+    let mePID = getpid()
+    var overlayOccluded = false
+    if let overlayNumber, let overlayInfo = list.first(where: { ($0[kCGWindowNumber as String] as? Int) == overlayNumber }),
+       let ob = overlayInfo[kCGWindowBounds as String] as? [String: CGFloat] {
+        let overlayBounds = CGRect(x: ob["X"] ?? 0, y: ob["Y"] ?? 0, width: ob["Width"] ?? 0, height: ob["Height"] ?? 0)
+        for w in list.prefix(while: { ($0[kCGWindowNumber as String] as? Int) != overlayNumber }) {
+            guard let owner = w[kCGWindowOwnerPID as String] as? Int32, owner != mePID,
+                  (w[kCGWindowLayer as String] as? Int) == 0,
+                  let wb = w[kCGWindowBounds as String] as? [String: CGFloat] else { continue }
+            if let a = w[kCGWindowAlpha as String] as? Double, a < 0.98 { continue }
+            if CGRect(x: wb["X"] ?? 0, y: wb["Y"] ?? 0, width: wb["Width"] ?? 0, height: wb["Height"] ?? 0).contains(overlayBounds) {
+                overlayOccluded = true; break
+            }
+        }
+    }
     // CG 坐标原点在主屏左上角，Cocoa 在主屏左下角
     let y = primary.frame.height - r.origin.y - r.height
     return TargetWindow(number: num, cocoaFrame: NSRect(x: r.origin.x, y: y, width: r.width, height: r.height),
-                        coveredByOtherApp: covered)
+                        coveredByOtherApp: covered, overlayOccluded: overlayOccluded)
 }
 
 // MARK: - 把成片 + 循环拼成一整条（约 8 小时），播放器全程只放一个文件，接缝不会卡；放到头再跳回循环开头
@@ -349,13 +380,14 @@ final class Show {
     let subWin: NSWindow
     let subView: SubtitleView
     let playerView: PlayerView
-    let player = AVPlayer()
+    let player = AVQueuePlayer()
     let timeline: Timeline
     let item: AVPlayerItem
     let videoOut = AVPlayerItemVideoOutput(pixelBufferAttributes: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA])
     var subObserver: Any?
     var currentSub = -1
     var tick: Timer?
+    var lastFrameChange = Date.distantPast
     var rampTimer: Timer?
     var timeObserver: Any?
     var volObserver: Any?
@@ -365,6 +397,13 @@ final class Show {
     var endObserver: NSObjectProtocol?
     var loopFailureObserver: NSObjectProtocol?
     var loopStatusObserver: NSKeyValueObservation?
+    var loopTemplateItem: AVPlayerItem?
+    var currentItemObs: NSKeyValueObservation?
+    var loopLooper: AVPlayerLooper?
+    var targetOccluded = false
+    var occlusionTimer: Timer?
+    var occludedSince: Date?
+    var playbackPaused = false
     var lastTarget = -1
     var lastFrame = NSRect.zero
     var sysAnim = false          // 窗口在做系统动画（最小化、还原、缩放、分屏）时浮层先藏起来
@@ -398,19 +437,20 @@ final class Show {
         readyObs = playerView.playerLayer.observe(\.isReadyForDisplay) { l, _ in
             if l.isReadyForDisplay { DispatchQueue.main.async { log("第一帧出画面，用时 \(Int(Date().timeIntervalSince(shownAt) * 1000))ms") } }
         }
-        player.replaceCurrentItem(with: item)
+        player.insert(item, after: nil)
         player.actionAtItemEnd = .none
+        currentItemObs = player.observe(\.currentItem) { [weak self] _, _ in
+            self?.updateMaxResolution()
+        }
 
-        // 一整条（约 8 小时）放完后跳回循环段开头继续，背景不会掉
+        // 一整条（约 8 小时）放完后跳回循环段开头继续；自定义循环交给 AVPlayerLooper，这里只处理内置时间线
         endObserver = NotificationCenter.default.addObserver(
             forName: .AVPlayerItemDidPlayToEndTime, object: nil, queue: .main) { [weak self] note in
             guard let self, let playing = note.object as? AVPlayerItem,
-                  playing === self.player.currentItem, self.phase != .done else { return }
-            let isBundled = playing === self.item
-            if isBundled { log("时间线放到头，跳回循环开头继续") }
-            let start = isBundled ? self.timeline.loopStart : .zero
-            self.player.seek(to: start, toleranceBefore: .zero, toleranceAfter: .zero)
-            self.player.play()
+                  playing === self.item, self.phase != .done else { return }
+            log("时间线放到头，跳回循环开头继续")
+            self.player.seek(to: self.timeline.loopStart, toleranceBefore: .zero, toleranceAfter: .zero)
+            if !self.playbackPaused { self.player.play() }
         }
         loopFailureObserver = NotificationCenter.default.addObserver(
             forName: .AVPlayerItemFailedToPlayToEndTime, object: nil, queue: .main) { [weak self] note in
@@ -465,8 +505,7 @@ final class Show {
             }
         }
 
-        tick = Timer.scheduledTimer(withTimeInterval: 1.0 / 60, repeats: true) { [weak self] _ in self?.follow() }
-        RunLoop.main.add(tick!, forMode: .common)   // 拖动菜单、窗口时也继续跟随
+        refreshTracking()   // 自适应间隔：拖动跟随 60Hz、稳态空闲 0.1s、暂停/隐藏 0.5s，菜单拖动时也继续跟随
         activateObs = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] n in
             let app = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
@@ -478,7 +517,7 @@ final class Show {
                     if self.lastTarget >= 0 { self.overlay.order(.above, relativeTo: self.lastTarget) }
                 }
             }
-            self?.follow()
+            self?.refreshTracking()
         }
     }
     var lastOtherActivation = Date.distantPast
@@ -491,14 +530,44 @@ final class Show {
             skipWin.setFrameOrigin(NSPoint(x: f.maxX - 72 - 18, y: f.maxY - 28 - 44))
             lastFrame = f
         }
+        updateMaxResolution()
+    }
+
+    private func refreshTracking() {
+        guard phase != .done else { return }
+        follow()
+        scheduleTick()
+    }
+
+    private func scheduleTick() {
+        guard phase != .done else { return }
+        let interval = desiredTickInterval()
+        if let tick, tick.isValid, abs(tick.timeInterval - interval) < 0.0001 { return }
+        tick?.invalidate()
+        let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
+            self?.refreshTracking()
+        }
+        timer.tolerance = interval * 0.1
+        tick = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    private func desiredTickInterval() -> TimeInterval {
+        if playbackPaused { return 0.5 }
+        if !overlay.isVisible { return sysAnim ? 0.1 : 0.5 }
+        // 字幕由 subObserver（30Hz 周期回调）驱动，tick 不需要为字幕保持高频
+        if Date().timeIntervalSince(lastFrameChange) < 0.06 { return 1.0 / 60 }
+        return 0.1
     }
 
     /// 跟着 Antigravity 窗口移动/缩放，并保持正好压在它上面（不会盖到别的 App 的窗口）
     func follow() {
         guard phase != .done else { return }
-        guard let t = findTargetWindow(pid: pid) else {
+        guard let t = findTargetWindow(pid: pid, overlayNumber: overlay.windowNumber) else {
+            targetOccluded = false
             if overlay.isVisible { overlay.orderOut(nil) }
             sysAnim = true; stableSince = Date()   // 再出现时多半是从 Dock 还原的动画，等停稳再露面
+            updatePlaybackState()
             if NSRunningApplication(processIdentifier: pid) == nil { finish(fast: true) }
             return
         }
@@ -507,18 +576,25 @@ final class Show {
         // 用户自己拖动、拉伸窗口时鼠标是按着的，照常跟随
         let mouseDown = NSEvent.pressedMouseButtons & 1 != 0
         if t.cocoaFrame != lastFrame {
+            lastFrameChange = Date()
             if !mouseDown && !sysAnim && overlay.isVisible { log("窗口在做系统动画，浮层先藏起来"); sysAnim = true }
             if sysAnim { stableSince = Date(); lastFrame = t.cocoaFrame }
         }
         if sysAnim {
             if overlay.isVisible { overlay.orderOut(nil) }
-            if Date().timeIntervalSince(stableSince) < 0.18 { return }   // 停稳 0.18 秒再回来
+            if Date().timeIntervalSince(stableSince) < 0.18 { updatePlaybackState(); return }   // 停稳 0.18 秒再回来
             sysAnim = false
             lastFrame = .zero   // 让 place 一定按最新位置重设一次
             log("窗口停稳，浮层回来")
         }
+        targetOccluded = t.overlayOccluded
         place(t)
         if overlay.isVisible && !overlay.isOnActiveSpace { overlay.orderOut(nil) }   // 目标窗口被挪到别的桌面：重新显示一次，浮层才会跟过去
+        updateWindowLevelAndOrder(t)
+        updatePlaybackState()
+    }
+
+    private func updateWindowLevelAndOrder(_ t: TargetWindow) {
         // Antigravity 窗口没被别的 App 压着（不管 Antigravity 在不在前台）：浮层放到浮动层级，点 Antigravity 时它把自己窗口提上来也盖不过浮层
         //   （以前只在 Antigravity 在前台时才升，别的 App 最小化后再点 Antigravity，Antigravity 会先盖过浮层一两帧，看着就是闪黑）
         // 被别的 App 压着：降回普通层级，紧贴在 Antigravity 窗口上方，不会盖住别的 App（这种情况点 Antigravity 仍可能轻微闪一下：Antigravity 提窗口比外部程序快，抢不过）
@@ -534,6 +610,40 @@ final class Show {
         if level == .normal { overlay.order(.above, relativeTo: t.number) }
         else if !wasVisible { overlay.orderFront(nil) }
         if t.number != lastTarget { lastTarget = t.number; log("跟随窗口 \(t.number)") }
+    }
+
+    /// 遮挡持续超过 0.25 秒才暂停（避免刚 orderFront 时窗口列表未稳定误暂停）；orderOut 隐藏立即暂停
+    private func updatePlaybackState() {
+        guard phase == .intro || phase == .revealed else { return }
+        let hiddenOrCovered = !overlay.isVisible || targetOccluded
+        let now = Date()
+        if hiddenOrCovered {
+            let since = occludedSince ?? now
+            occludedSince = since
+            let elapsed = now.timeIntervalSince(since)
+            if elapsed < 0.25 { scheduleOcclusionCheck(after: 0.25 - elapsed) }
+        } else {
+            occludedSince = nil
+            occlusionTimer?.invalidate(); occlusionTimer = nil
+        }
+        // 独立版没有失焦暂停配置，焦点策略恒为继续播放，这里只需合并遮挡暂停
+        let shouldPause = !overlay.isVisible || (occludedSince.map { now.timeIntervalSince($0) >= 0.25 } ?? false)
+        guard shouldPause != playbackPaused else { return }
+        playbackPaused = shouldPause
+        if shouldPause { player.pause() } else { player.play() }
+    }
+
+    private func scheduleOcclusionCheck(after delay: TimeInterval) {
+        occlusionTimer?.invalidate()
+        let timer = Timer(timeInterval: max(delay, 0.01), repeats: false) { [weak self] timer in
+            timer.invalidate()
+            guard let self else { return }
+            self.occlusionTimer = nil
+            self.updatePlaybackState()
+            self.scheduleTick()
+        }
+        occlusionTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
     }
 
     /// 点「跳过」：跳过开屏。开着循环背景就直接跳到循环段并透出界面，否则整个关掉
@@ -576,43 +686,89 @@ final class Show {
         if phase == .revealed && inLoopAudio { _ = playConfiguredLoopVideo() }
     }
 
-    // 自定义视频单独播放，保留它自己的尺寸和旋转信息。
+    // 自定义视频单独播放：纯视频轨模板 + AVPlayerLooper 无缝循环，保留尺寸和旋转信息
     private func playConfiguredLoopVideo() -> Bool {
         guard let url = config.availableLoopVideoURL else {
             restoreBundledLoop()
             return false
         }
-        let custom = AVPlayerItem(url: url)
-        loopStatusObserver = custom.observe(\.status) { [weak self] failed, _ in
-            guard failed.status == .failed else { return }
-            DispatchQueue.main.async { [weak self] in self?.fallBackFromLoopVideo(failed) }
+        stopLoopLooper()
+        player.pause()
+        let custom = makeLoopTemplateItem(url)
+        loopTemplateItem = custom
+        loopStatusObserver = custom.observe(\.status) { [weak self] item, _ in
+            guard item.status == .failed else { return }
+            DispatchQueue.main.async { [weak self] in self?.fallBackFromLoopVideo(item) }
         }
         if let o = timeObserver { player.removeTimeObserver(o); timeObserver = nil }
         if let o = volObserver { player.removeTimeObserver(o); volObserver = nil }
         hideSubtitles()
         rampTimer?.invalidate()
         player.volume = 0
-        player.replaceCurrentItem(with: custom)
-        player.play()
+        loopLooper = AVPlayerLooper(player: player, templateItem: custom)
+        updateMaxResolution()
+        if !playbackPaused { player.play() }
         return true
     }
 
+    /// 只插入一条视频轨的 composition 做模板：looper 内部入队的副本也不带音轨（isEnabled=false 不会被副本继承）
+    private func makeLoopTemplateItem(_ url: URL) -> AVPlayerItem {
+        let asset = AVURLAsset(url: url)
+        let comp = AVMutableComposition()
+        var loopAsset: AVAsset = asset
+        if let vt = asset.tracks(withMediaType: .video).first,
+           let cvt = comp.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid),
+           (try? cvt.insertTimeRange(vt.timeRange, of: vt, at: .zero)) != nil,
+           !comp.tracks(withMediaType: .video).isEmpty {
+            cvt.preferredTransform = vt.preferredTransform
+            loopAsset = comp.copy() as! AVComposition
+        }
+        let custom = AVPlayerItem(asset: loopAsset)
+        custom.preferredMaximumResolution = loopMaxResolution()
+        return custom
+    }
+
+    private func loopMaxResolution() -> CGSize {
+        let scale = overlay.screen?.backingScaleFactor ?? 2
+        let size = overlay.frame.size
+        return CGSize(width: size.width * scale, height: size.height * scale)
+    }
+
+    private func updateMaxResolution() {
+        let maxRes = loopMaxResolution()
+        item.preferredMaximumResolution = maxRes
+        player.currentItem?.preferredMaximumResolution = maxRes
+    }
+
+    private func stopLoopLooper() {
+        loopStatusObserver = nil
+        loopTemplateItem = nil
+        if let looper = loopLooper {
+            loopLooper = nil
+            looper.disableLooping()
+        }
+        player.removeAllItems()
+    }
+
     private func fallBackFromLoopVideo(_ failed: AVPlayerItem) {
-        guard phase == .revealed, failed === player.currentItem, failed !== item else { return }
+        // 只响应当前生效的自定义循环（模板或 looper 在队 item），忽略切回内置后迟到的旧 item 失败回调
+        guard phase == .revealed, loopLooper != nil, failed !== item,
+              failed === loopTemplateItem || player.items().contains(where: { $0 === failed }) else { return }
         log("自定义循环视频无法播放，切回内置背景")
         restoreBundledLoop()
     }
 
     private func restoreBundledLoop() {
-        guard player.currentItem !== item else { return }
-        loopStatusObserver = nil
+        let needsRestore = loopLooper != nil || player.currentItem !== item || player.items().count != 1
+        stopLoopLooper()
+        guard needsRestore else { return }
         player.pause()
-        player.replaceCurrentItem(with: item)
+        player.insert(item, after: nil)
         player.seek(to: timeline.loopStart, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] completed in
             guard completed else { return }
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.phase == .revealed, self.player.currentItem === self.item else { return }
-                self.player.play()
+                if !self.playbackPaused { self.player.play() }
             }
         }
     }
@@ -664,13 +820,15 @@ final class Show {
         // 开屏音效（冲击声、闪光）照常放完，等进入循环文件再换音量
     }
 
-    /// 菜单里拖滑块时实时生效
+    /// 菜单里拖滑块时实时生效（只改内存状态和播放参数，不扫窗口列表）
     func apply(_ c: Config) {
         config = c
         guard phase != .ending && phase != .done else { return }
         if phase == .revealed { overlay.alphaValue = c.residualAlpha }
         rampTimer?.invalidate()
         player.volume = inLoopAudio ? 0 : Float(c.introVolume)
+        updatePlaybackState()
+        scheduleTick()
     }
 
     func rampVolume(to target: Float, over seconds: Double, then: (() -> Void)? = nil) {
@@ -703,14 +861,18 @@ final class Show {
         guard phase != .done else { return }
         phase = .done
         tick?.invalidate(); rampTimer?.invalidate()
+        occlusionTimer?.invalidate(); occlusionTimer = nil
         if let o = timeObserver { player.removeTimeObserver(o) }
         if let o = volObserver { player.removeTimeObserver(o) }
         if let o = subObserver { player.removeTimeObserver(o) }
         if let o = endObserver { NotificationCenter.default.removeObserver(o) }
         if let o = loopFailureObserver { NotificationCenter.default.removeObserver(o) }
         loopStatusObserver = nil
+        currentItemObs = nil
+        readyObs = nil
         if let o = activateObs { NSWorkspace.shared.notificationCenter.removeObserver(o) }
-        player.pause(); player.replaceCurrentItem(with: nil)
+        stopLoopLooper()
+        player.pause(); player.removeAllItems()
         overlay.removeChildWindow(skipWin); overlay.removeChildWindow(subWin)
         skipWin.orderOut(nil); subWin.orderOut(nil); overlay.orderOut(nil)
         log("播放结束")
@@ -892,6 +1054,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var introVolRow: SliderRow!
     var show: Show?
     var waiting: Timer?
+    var configSaveTimer: Timer?
     var settings: SettingsWindow?
     var cache: TimelineCache?
     /// 只拼这次要放的那一条（开屏+循环 或 只循环），另一条用到时再现场拼短的
@@ -1049,7 +1212,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
     func addView(_ v: NSView, _ m: NSMenu) { let i = NSMenuItem(); i.view = v; m.addItem(i) }
 
-    func menuWillOpen(_ menu: NSMenu) { config = Config.load(); refreshMenu() }
+    func menuWillOpen(_ menu: NSMenu) { flushConfigSave(); config = Config.load(); refreshMenu() }
 
     func refreshMenu() {
         settings?.refresh()
@@ -1061,10 +1224,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func update(_ change: (inout Config) -> Void) {
-        change(&config); config.save(); show?.apply(config)
+        change(&config)
+        show?.apply(config)
+        configSaveTimer?.invalidate()
+        let timer = Timer(timeInterval: 0.35, repeats: false) { [weak self] timer in
+            timer.invalidate()
+            guard let self else { return }
+            self.configSaveTimer = nil
+            self.config.save()
+        }
+        configSaveTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    private func flushConfigSave() {
+        guard let timer = configSaveTimer else { return }
+        timer.invalidate()
+        configSaveTimer = nil
+        config.save()
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        flushConfigSave()
+        waiting?.invalidate(); waiting = nil
     }
 
     func setLoopVideo(_ path: String?) -> Bool {
+        configSaveTimer?.invalidate(); configSaveTimer = nil
         var updated = config
         updated.loopVideoPath = path
         guard updated.save() else { return false }
@@ -1091,6 +1277,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         a.buttons[0].hasDestructiveAction = true
         guard a.runModal() == .alertFirstButtonReturn else { return }
         show?.teardown()
+        configSaveTimer?.invalidate(); configSaveTimer = nil
         let fm = FileManager.default, home = fm.homeDirectoryForCurrentUser
         let label = "io.github.celestewynne0506-pixel.antigravity-boot-animation"
         try? fm.removeItem(at: home.appendingPathComponent("Library/LaunchAgents/\(label).plist"))
@@ -1107,6 +1294,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) { exit(0) }
     }
     @objc func openSettings() {
+        flushConfigSave()
         config = Config.load()
         if settings == nil { settings = SettingsWindow(app: self) }
         settings!.refresh()
@@ -1133,23 +1321,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard let app = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
               app.bundleIdentifier == targetBundleID else { return }
         syncIcon()
+        flushConfigSave()
         config = Config.load()
         log("检测到 Antigravity 启动 pid=\(app.processIdentifier)，开屏=\(config.playIntro) 循环背景=\(config.loopBackground)")
         guard config.playIntro || config.loopBackground else { return }
         show?.teardown()
         let withIntro = config.playIntro
         _ = ensureCache(withIntro: withIntro)   // 趁等窗口的这几秒在后台拼
-        // 等主窗口出现，最多 30 秒
+        // 等主窗口出现，最多 30 秒；没找到按 1.5 倍退避（0.1s 起，上限 0.5s）
         let pid = app.processIdentifier, deadline = Date().addingTimeInterval(30)
+        scheduleWindowWait(pid: pid, app: app, withIntro: withIntro, deadline: deadline, delay: 0.1)
+    }
+
+    private func scheduleWindowWait(pid: pid_t, app: NSRunningApplication, withIntro: Bool, deadline: Date, delay: TimeInterval) {
         waiting?.invalidate()
-        waiting = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] timer in
-            guard let self else { timer.invalidate(); return }
+        let timer = Timer(timeInterval: delay, repeats: false) { [weak self] timer in
+            timer.invalidate()
+            guard let self else { return }
+            self.waiting = nil
             if let t = findTargetWindow(pid: pid) {
-                timer.invalidate(); self.start(pid: pid, target: t, withIntro: withIntro, exitWhenDone: false)
+                self.start(pid: pid, target: t, withIntro: withIntro, exitWhenDone: false)
             } else if Date() > deadline || app.isTerminated {
-                timer.invalidate(); self.releaseIfIdle(); log("等不到 Antigravity 主窗口，放弃这次")
+                self.releaseIfIdle(); log("等不到 Antigravity 主窗口，放弃这次")
+            } else {
+                self.scheduleWindowWait(pid: pid, app: app, withIntro: withIntro, deadline: deadline, delay: min(delay * 1.5, 0.5))
             }
         }
+        waiting = timer
+        RunLoop.main.add(timer, forMode: .common)
     }
 
     @objc func appTerminated(_ n: Notification) {
@@ -1157,7 +1356,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
               app.bundleIdentifier == targetBundleID else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
             guard let self, !self.targetRunning else { return }
-            self.waiting?.invalidate()
+            self.waiting?.invalidate(); self.waiting = nil
             self.show?.teardown()
             self.syncIcon(); self.releaseIfIdle()
         }

@@ -10,6 +10,7 @@ final class CombinedAnimationApp: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem?
     private var lockFD: Int32 = -1
     private var showSettingsObserver: NSObjectProtocol?
+    private var settingsSaveTimer: Timer?
     private let showSettingsNote = Notification.Name("io.github.wynneceles.codex-antigravity-boot-animation.show-settings")
     private(set) var settings: CombinedSettings
     private(set) var playbacks: [AnimationTarget: TargetPlayback] = [:]
@@ -45,6 +46,7 @@ final class CombinedAnimationApp: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        flushSettingsSave()
         settingsWindow?.closeSheets()
         playbacks.values.forEach { $0.tearDown() }
         if let showSettingsObserver {
@@ -57,9 +59,25 @@ final class CombinedAnimationApp: NSObject, NSApplicationDelegate {
     func update(_ target: AnimationTarget, change: (inout Config) -> Void) -> Bool {
         var proposed = settings
         change(&proposed[target])
-        guard persist(proposed) else { return false }
+        settings = proposed
         playbacks[target]?.updateAppearance(settings[target])
+        settingsSaveTimer?.invalidate()
+        let timer = Timer(timeInterval: 0.35, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated { self?.flushSettingsSave() }
+        }
+        settingsSaveTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
         return true
+    }
+
+    private func flushSettingsSave() {
+        settingsSaveTimer?.invalidate()
+        settingsSaveTimer = nil
+        do {
+            try file.save(settings)
+        } catch {
+            log("保存设置失败：\(error.localizedDescription)")
+        }
     }
 
     func setLoopVideo(_ path: String?, for targets: [AnimationTarget]) -> Bool {
@@ -157,6 +175,8 @@ final class CombinedAnimationApp: NSObject, NSApplicationDelegate {
 
     private func persist(_ proposed: CombinedSettings) -> Bool {
         do {
+            settingsSaveTimer?.invalidate()
+            settingsSaveTimer = nil
             try file.save(proposed)
             settings = proposed
             return true

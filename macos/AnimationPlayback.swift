@@ -93,13 +93,30 @@ struct Subtitle: Codable { var text: String; var start: Double; var end: Double 
 
 // MARK: - 日志
 
+private enum PlaybackLogWriter {
+    static let queue = DispatchQueue(label: "animation.playback.log", qos: .utility)
+    static let formatter: DateFormatter = {
+        let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS"; return f
+    }()
+}
+
 func log(_ msg: String) {
-    let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS"
-    let line = "\(f.string(from: Date())) \(msg)\n"
-    if let h = try? FileHandle(forWritingTo: logURL) {
-        h.seekToEndOfFile(); h.write(line.data(using: .utf8)!); try? h.close()
-    } else {
-        try? line.data(using: .utf8)!.write(to: logURL)
+    PlaybackLogWriter.queue.async {
+        let line = "\(PlaybackLogWriter.formatter.string(from: Date())) \(msg)\n"
+        guard let data = line.data(using: .utf8) else { return }
+        let fd = open(logURL.path, O_WRONLY | O_CREAT | O_APPEND, 0o644)
+        guard fd >= 0 else { return }
+        defer { close(fd) }
+        data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            var written = 0
+            while written < data.count {
+                let n = Darwin.write(fd, base + written, data.count - written)
+                if n < 0 { if errno == EINTR { continue }; break }
+                if n == 0 { break }
+                written += n
+            }
+        }
     }
 }
 
@@ -115,6 +132,7 @@ struct TargetWindow {
     let cocoaFrame: NSRect
     let covered: Bool
     let fullyCovered: Bool
+    let overlayOccluded: Bool
     let overlayAboveTarget: Bool
     let overlayNeedsOrdering: Bool
     let overlayFrame: NSRect?
@@ -201,6 +219,18 @@ func findTargetWindow(pid: pid_t, preferred: Int? = nil, overlayNumber: Int? = n
         coverBelowOverlay = coverBelowOverlay || overlayAboveTarget
         fullyCovered = fullyCovered || (window.alpha >= 1 && window.bounds.contains(target.bounds))
     }
+    // 部分系统版本 NSWindow.occlusionState 恒不含 .visible（实测恒为 8192），改用同一份快照判断浮层是否被不透明窗口盖住。
+    var overlayOccluded = false
+    if let overlayIndex = windows.firstIndex(where: { $0.number == overlayNumber }) {
+        let overlayBounds = windows[overlayIndex].bounds
+        for window in windows.prefix(overlayIndex) {
+            if window.layer == 0, !playbackWindows.contains(window.number),
+               window.alpha >= 0.98, window.bounds.contains(overlayBounds) {
+                overlayOccluded = true
+                break
+            }
+        }
+    }
     let dialog = lowestDialog.flatMap { number in lowestCover.map { TargetWindow.Dialog(number: number, anchor: $0) } }
     func cocoaFrame(_ bounds: CGRect) -> NSRect {
         NSRect(x: bounds.minX, y: primary.frame.height - bounds.maxY, width: bounds.width, height: bounds.height)
@@ -208,7 +238,7 @@ func findTargetWindow(pid: pid_t, preferred: Int? = nil, overlayNumber: Int? = n
     // 目标与浮层必须在同一份快照里比较，切桌面时分别取样会看到不同帧。
     let overlayFrame = windows.first { $0.number == overlayNumber }.map { cocoaFrame($0.bounds) }
     return TargetWindow(number: target.number, cocoaFrame: cocoaFrame(target.bounds), covered: lowestCover != nil,
-                        fullyCovered: fullyCovered, overlayAboveTarget: overlayAboveTarget,
+                        fullyCovered: fullyCovered, overlayOccluded: overlayOccluded, overlayAboveTarget: overlayAboveTarget,
                         overlayNeedsOrdering: !overlayAboveTarget || coverBelowOverlay,
                         overlayFrame: overlayFrame, dialog: dialog)
 }
@@ -422,7 +452,7 @@ final class Show {
     let subView: SubtitleView
     let playerView: PlayerView
     var player = AVPlayer()
-    private let bundledItem: AVPlayerItem?
+    private var bundledItem: AVPlayerItem?
     private let loopStart: CMTime
     let videoOut = AVPlayerItemVideoOutput(pixelBufferAttributes: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA])
     var subObserver: Any?
@@ -441,11 +471,16 @@ final class Show {
     private var lastCovered = false
     var inLoopAudio = false
     private var pausedForFocus = false
+    private var playbackPaused = true
+    private var occludedSince: TimeInterval?
+    private var targetOccluded = false
     var endObserver: NSObjectProtocol?
     var loopFailureObserver: NSObjectProtocol?
     var loopStatusObserver: NSKeyValueObservation?
     // 换循环壁纸时先把新播放器叠在旧画面上，首帧出来后再交接。
     private var playingLoopURL: URL?
+    private var loopLooper: AVPlayerLooper?
+    private var swapLooper: AVPlayerLooper?
     private var swapPlayer: AVPlayer?
     private var swapLayer: AVPlayerLayer?
     private var swapURL: URL?
@@ -500,15 +535,14 @@ final class Show {
         player.replaceCurrentItem(with: bundledItem)
         player.actionAtItemEnd = .none
 
-        // 一整条（约 8 小时）放完后跳回循环段开头继续，背景不会掉
+        // 内置时间线放到头（约 8 小时）后跳回循环段开头；自定义循环由 AVPlayerLooper 接管，不会走到这里
         endObserver = NotificationCenter.default.addObserver(
             forName: .AVPlayerItemDidPlayToEndTime, object: nil, queue: .main) { [weak self] note in
             guard let self, let playing = note.object as? AVPlayerItem,
-                  playing === self.player.currentItem, self.phase == .intro || self.phase == .revealed else { return }
-            let isBundled = playing === self.bundledItem
-            if isBundled { log("时间线放到头，跳回循环开头继续") }
-            let start = isBundled ? self.loopStart : .zero
-            self.player.seek(to: start, toleranceBefore: .zero, toleranceAfter: .zero)
+                  playing === self.bundledItem, playing === self.player.currentItem,
+                  self.phase == .intro || self.phase == .revealed else { return }
+            log("时间线放到头，跳回循环开头继续")
+            self.player.seek(to: self.loopStart, toleranceBefore: .zero, toleranceAfter: .zero)
             self.refreshTracking(startPlayback: true)
         }
         loopFailureObserver = NotificationCenter.default.addObserver(
@@ -579,11 +613,12 @@ final class Show {
             if event.type == .leftMouseDown {
                 guard self.overlay.isVisible, self.overlay.isOnActiveSpace,
                       self.lastFrame.insetBy(dx: -8, dy: -8).contains(NSEvent.mouseLocation) else { return }
+                self.refreshTracking()
             } else {
                 guard now <= self.dragTrackingUntil else { return }
+                self.dragTrackingUntil = now + Self.dragReleaseGrace
+                self.refreshTracking()
             }
-            self.dragTrackingUntil = now + Self.dragReleaseGrace
-            self.refreshTracking()
         }
         let workspace = NSWorkspace.shared.notificationCenter
         workspaceObservers.append(workspace.addObserver(
@@ -620,18 +655,33 @@ final class Show {
     func place(_ t: TargetWindow) {
         if t.cocoaFrame != lastFrame {
             overlay.setFrame(t.cocoaFrame, display: true)
-            subWin.setFrame(t.cocoaFrame, display: true)
+            subWin.setFrame(t.cocoaFrame, display: false)
             let f = t.cocoaFrame
             skipWin.setFrameOrigin(NSPoint(x: f.maxX - 72 - 18, y: f.maxY - 28 - 44))
             lastFrame = f
+            updatePreferredResolution()
         }
+    }
+
+    private func preferredLoopResolution() -> CGSize {
+        let scale = overlay.screen?.backingScaleFactor ?? NSScreen.screens.first?.backingScaleFactor ?? 2
+        let size = overlay.frame.size
+        return CGSize(width: max(64, size.width * scale), height: max(64, size.height * scale))
+    }
+
+    private func updatePreferredResolution() {
+        let maxSize = preferredLoopResolution()
+        if playingLoopURL != nil { player.currentItem?.preferredMaximumResolution = maxSize }
+        swapPlayer?.currentItem?.preferredMaximumResolution = maxSize
     }
 
     /// 跟随目标窗口并返回下一次检查的间隔。
     private func follow(startPlayback: Bool) -> TimeInterval {
         guard let t = findTargetWindow(pid: pid, preferred: lastTarget, overlayNumber: overlay.windowNumber) else {
+            targetOccluded = false
             return followOffscreen(startPlayback: startPlayback)
         }
+        targetOccluded = t.overlayOccluded
         let focused = NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
         let behavior = loopBehavior(isFocused: focused)
         if behavior == .pauseAndHide {
@@ -639,7 +689,7 @@ final class Show {
             if overlay.isVisible { overlay.orderOut(nil) }
             resetSpaceTracking()
             dialogOrdering = nil
-            return t.fullyCovered ? Self.coveredTrackingInterval : Self.idleTrackingInterval
+            return Self.coveredTrackingInterval
         }
 
         let now = ProcessInfo.processInfo.systemUptime
@@ -661,12 +711,13 @@ final class Show {
         }
         if t.number != lastTarget { lastTarget = t.number; log("跟随窗口 \(t.number)") }
         let interval = presentOverlay(for: t, focused: focused, returnedWithOverlay: returnedWithOverlay, startPlayback: startPlayback)
-        guard dragging, interval == Self.idleTrackingInterval, overlay.isVisible else { return interval }
+        guard dragging, frameChanged, interval == Self.idleTrackingInterval, overlay.isVisible else { return interval }
         let refreshRate = overlay.screen?.maximumFramesPerSecond ?? 60
         return 1.0 / Double(min(120, max(60, refreshRate)))
     }
 
     private func followOffscreen(startPlayback: Bool) -> TimeInterval {
+        targetOccluded = false
         let behavior = loopBehavior(isFocused: false)
         updatePlayback(for: behavior, start: startPlayback)
         let targetRunning = NSRunningApplication(processIdentifier: pid) != nil
@@ -761,7 +812,7 @@ final class Show {
 
     private func presentOverlay(for t: TargetWindow, focused: Bool, returnedWithOverlay: Bool, startPlayback: Bool) -> TimeInterval {
         let behavior = loopBehavior(isFocused: focused)
-        let interval = t.fullyCovered ? Self.coveredTrackingInterval : Self.idleTrackingInterval
+        let baseInterval = t.fullyCovered ? Self.coveredTrackingInterval : Self.idleTrackingInterval
         lastCovered = t.covered
         place(t)
         if overlay.isVisible && !returnedWithOverlay && !overlay.isOnActiveSpace { overlay.orderOut(nil) }
@@ -779,7 +830,7 @@ final class Show {
             if changedLevel || !overlay.isVisible || t.overlayNeedsOrdering { overlay.order(.above, relativeTo: t.number) }
         } else if !overlay.isVisible { overlay.orderFront(nil) }
         updatePlayback(for: overlay.isVisible ? behavior : loopBehavior(isFocused: false), start: startPlayback)
-        return interval
+        return playbackPaused ? Self.coveredTrackingInterval : baseInterval
     }
 
     private func placeBelowDialog(_ dialog: TargetWindow.Dialog, for target: TargetWindow) -> TimeInterval {
@@ -820,9 +871,24 @@ final class Show {
 
     private func updatePlayback(for behavior: InactiveLoopBehavior, start: Bool) {
         guard phase == .intro || phase == .revealed else { return }
-        let shouldPause = behavior != .continuePlaying
-        guard start || shouldPause != pausedForFocus else { return }
-        pausedForFocus = shouldPause
+        let now = ProcessInfo.processInfo.systemUptime
+        let hiddenNow = !overlay.isVisible || targetOccluded
+        if hiddenNow {
+            if occludedSince == nil { occludedSince = now }
+        } else {
+            occludedSince = nil
+        }
+        // 刚排到目标上方时遮挡快照可能还没稳定，持续遮挡确认后再暂停；orderOut 隐藏则立即暂停
+        let occluded = hiddenNow && (now - (occludedSince ?? now) >= 0.25 || !overlay.isVisible)
+        pausedForFocus = behavior != .continuePlaying
+        let shouldPause = pausedForFocus || occluded
+        guard start || shouldPause != playbackPaused else { return }
+        playbackPaused = shouldPause
+        if shouldPause {
+            log(!overlay.isVisible ? "暂停循环播放（浮层已隐藏）" : (pausedForFocus ? "暂停循环播放（窗口不在前台）" : "暂停循环播放（浮层被其他窗口遮挡）"))
+        } else {
+            log("恢复循环播放")
+        }
         if shouldPause {
             player.pause()
             swapPlayer?.pause()
@@ -894,16 +960,60 @@ final class Show {
 
     private func playLoopVideo(_ video: LocalMP4) {
         cancelSwap()
-        let custom = AVPlayerItem(asset: video.asset)
-        observeLoopStatus(of: custom)
-        if let o = timeObserver { player.removeTimeObserver(o); timeObserver = nil }
-        if let o = volObserver { player.removeTimeObserver(o); volObserver = nil }
+        let item = makeLoopItem(video)
+        let (nextPlayer, looper) = makeLoopQueuePlayer(for: item)
         hideSubtitles()
+        releaseMainPlayer()
         rampTimer?.invalidate()
-        player.volume = 0
-        player.replaceCurrentItem(with: custom)
+        player = nextPlayer
+        loopLooper = looper
+        playerView.playerLayer.player = nextPlayer
         playingLoopURL = video.asset.url
+        playbackPaused = true
+        observeLoopStatus(of: nextPlayer)
+        if !pausedForFocus { playbackPaused = false; nextPlayer.play() }
         refreshTracking(startPlayback: true)
+    }
+
+    /// 循环模板只保留视频轨：既省去静音下的音轨解码，也避免 AVPlayerLooper 内部复制的 item 重新启用音轨。
+    private func makeLoopItem(_ video: LocalMP4) -> AVPlayerItem {
+        let asset = video.asset
+        let comp = AVMutableComposition()
+        if let vt = asset.tracks(withMediaType: .video).first,
+           let cvt = comp.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid),
+           (try? cvt.insertTimeRange(vt.timeRange, of: vt, at: .zero)) != nil {
+            cvt.preferredTransform = vt.preferredTransform
+        }
+        let itemAsset: AVAsset = comp.tracks(withMediaType: .video).isEmpty ? asset : (comp.copy() as! AVComposition)
+        let item = AVPlayerItem(asset: itemAsset)
+        item.preferredMaximumResolution = preferredLoopResolution()
+        return item
+    }
+
+    private func makeLoopQueuePlayer(for item: AVPlayerItem) -> (AVQueuePlayer, AVPlayerLooper) {
+        let queue = AVQueuePlayer()
+        queue.automaticallyWaitsToMinimizeStalling = false
+        queue.volume = 0
+        let looper = AVPlayerLooper(player: queue, templateItem: item)
+        return (queue, looper)
+    }
+
+    private func releaseMainPlayer() {
+        loopLooper?.disableLooping()
+        loopLooper = nil
+        removeTimeObservers(from: player)
+        player.pause()
+        if let queue = player as? AVQueuePlayer {
+            queue.removeAllItems()
+        } else {
+            player.replaceCurrentItem(with: nil)
+        }
+    }
+
+    private func removeTimeObservers(from target: AVPlayer) {
+        if let o = timeObserver { target.removeTimeObserver(o); timeObserver = nil }
+        if let o = volObserver { target.removeTimeObserver(o); volObserver = nil }
+        if let o = subObserver { target.removeTimeObserver(o); subObserver = nil }
     }
 
     /// 新壁纸先用独立播放器准备首帧，避免替换当前项目时出现黑帧。首帧出来后叠化 0.5 秒。
@@ -920,22 +1030,20 @@ final class Show {
             return
         }
 
-        let nextPlayer = AVPlayer()
-        nextPlayer.automaticallyWaitsToMinimizeStalling = false
-        nextPlayer.actionAtItemEnd = .none
-        nextPlayer.volume = 0
-        let nextItem = AVPlayerItem(asset: video.asset)
+        let nextItem = makeLoopItem(video)
+        let (queuePlayer, looper) = makeLoopQueuePlayer(for: nextItem)
+        let nextPlayer: AVPlayer = queuePlayer
+        swapLooper = looper
         swapToken += 1
         let token = swapToken
-        swapStatusObserver = nextItem.observe(\.status, options: [.initial, .new]) { [weak self] item, _ in
-            guard item.status == .failed else { return }
+        swapStatusObserver = queuePlayer.observe(\.currentItem?.status, options: [.initial, .new]) { [weak self] player, _ in
+            guard let item = player.currentItem, item.status == .failed else { return }
             DispatchQueue.main.async {
                 guard let self, token == self.swapToken else { return }
                 log("新循环壁纸加载失败：\(item.error?.localizedDescription ?? "未知错误")，继续播放原壁纸")
                 self.cancelSwap()
             }
         }
-        nextPlayer.replaceCurrentItem(with: nextItem)
 
         let nextLayer = AVPlayerLayer(player: nextPlayer)
         nextLayer.videoGravity = .resizeAspectFill
@@ -952,7 +1060,7 @@ final class Show {
         swapURL = url
         swapFading = false
         swapStale = false
-        if !pausedForFocus { nextPlayer.play() }
+        if !playbackPaused { nextPlayer.play() }
         log("切换循环壁纸 → \(url.lastPathComponent)，等待新视频首帧")
 
         swapReadyObserver = nextLayer.observe(\.isReadyForDisplay, options: [.initial, .new]) { [weak self] layer, _ in
@@ -974,7 +1082,7 @@ final class Show {
         swapFading = true
         swapReadyObserver?.invalidate()
         swapReadyObserver = nil
-        if pausedForFocus { nextPlayer.pause() }
+        if playbackPaused { nextPlayer.pause() }
         log("新循环壁纸出首帧，0.5 秒叠化")
         CATransaction.begin()
         CATransaction.setAnimationDuration(0.5)
@@ -996,10 +1104,13 @@ final class Show {
 
         let oldPlayer = player
         let oldLayer = playerView.playerLayer
+        loopLooper?.disableLooping()
         readyObs?.invalidate()
         swapReadyObserver?.invalidate()
         swapStatusObserver?.invalidate()
         swapToken += 1
+        loopLooper = swapLooper
+        swapLooper = nil
         swapPlayer = nil
         swapLayer = nil
         swapURL = nil
@@ -1010,20 +1121,27 @@ final class Show {
         playerView.playerLayer = layer
         playingLoopURL = url
         loopStatusObserver?.invalidate()
-        observeLoopStatus(of: item)
+        observeLoopStatus(of: player)
         observeReady(for: layer)
         player.volume = 0
-        if pausedForFocus { player.pause() } else { player.play() }
+        if playbackPaused { player.pause() } else { player.play() }
 
         oldLayer.removeFromSuperlayer()
         oldLayer.player = nil
         oldPlayer.pause()
-        oldPlayer.replaceCurrentItem(with: nil)
+        removeTimeObservers(from: oldPlayer)
+        if let oldQueue = oldPlayer as? AVQueuePlayer {
+            oldQueue.removeAllItems()
+        } else {
+            oldPlayer.replaceCurrentItem(with: nil)
+        }
         log("循环壁纸已切换为 \(url.lastPathComponent)")
     }
 
     private func cancelSwap() {
         swapToken += 1
+        swapLooper?.disableLooping()
+        swapLooper = nil
         swapReadyObserver?.invalidate()
         swapStatusObserver?.invalidate()
         swapReadyObserver = nil
@@ -1039,7 +1157,11 @@ final class Show {
         layer?.removeFromSuperlayer()
         layer?.player = nil
         nextPlayer?.pause()
-        nextPlayer?.replaceCurrentItem(with: nil)
+        if let nextQueue = nextPlayer as? AVQueuePlayer {
+            nextQueue.removeAllItems()
+        } else {
+            nextPlayer?.replaceCurrentItem(with: nil)
+        }
     }
 
     private func observeReady(for layer: AVPlayerLayer) {
@@ -1054,10 +1176,10 @@ final class Show {
         }
     }
 
-    private func observeLoopStatus(of item: AVPlayerItem) {
+    private func observeLoopStatus(of player: AVPlayer) {
         loopStatusObserver?.invalidate()
-        loopStatusObserver = item.observe(\.status, options: [.initial, .new]) { [weak self] failed, _ in
-            guard failed.status == .failed else { return }
+        loopStatusObserver = player.observe(\.currentItem?.status, options: [.initial, .new]) { [weak self] player, _ in
+            guard let failed = player.currentItem, failed.status == .failed else { return }
             DispatchQueue.main.async { [weak self] in self?.fallBackFromLoopVideo(failed) }
         }
     }
@@ -1074,12 +1196,27 @@ final class Show {
             teardown()
             return
         }
-        guard player.currentItem !== bundledItem else { return }
+        if player.currentItem !== bundledItem {
+            let asset = bundledItem.asset
+            let hadVideoOut = bundledItem.outputs.contains(where: { $0 === videoOut })
+            hideSubtitles()
+            releaseMainPlayer()
+            if hadVideoOut { bundledItem.remove(videoOut) }
+            let item = AVPlayerItem(asset: asset)
+            if hadVideoOut { item.add(videoOut) }
+            self.bundledItem = item
+            let bundledPlayer = AVPlayer()
+            bundledPlayer.actionAtItemEnd = .none
+            player = bundledPlayer
+            playerView.playerLayer.player = bundledPlayer
+            bundledPlayer.replaceCurrentItem(with: item)
+        }
         loopStatusObserver?.invalidate()
         loopStatusObserver = nil
         playingLoopURL = nil
+        playbackPaused = true
         player.pause()
-        player.replaceCurrentItem(with: bundledItem)
+        player.volume = inLoopAudio ? 0 : Float(config.introVolume)
         player.seek(to: loopStart, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] completed in
             guard completed else { return }
             DispatchQueue.main.async { [weak self] in
@@ -1138,7 +1275,7 @@ final class Show {
         // 开屏音效（冲击声、闪光）照常放完，等进入循环文件再换音量
     }
 
-    /// 菜单里拖滑块时实时生效
+    /// 菜单里拖滑块时实时生效（不触发窗口列表扫描；跟踪定时器照常按原节奏运行）
     func apply(_ c: Config) {
         config = c
         guard phase != .ending && phase != .done else { return }
@@ -1146,7 +1283,8 @@ final class Show {
         rampTimer?.invalidate()
         player.volume = inLoopAudio ? 0 : Float(c.introVolume)
         swapPlayer?.volume = 0
-        refreshTracking()
+        let focused = NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
+        updatePlayback(for: loopBehavior(isFocused: focused), start: false)
     }
 
     func rampVolume(to target: Float, over seconds: Double, then: (() -> Void)? = nil) {
@@ -1180,19 +1318,17 @@ final class Show {
         phase = .done
         cancelSwap()
         tick?.invalidate(); rampTimer?.invalidate()
-        if let o = timeObserver { player.removeTimeObserver(o) }
-        if let o = volObserver { player.removeTimeObserver(o) }
-        if let o = subObserver { player.removeTimeObserver(o) }
+        releaseMainPlayer()
         if let o = endObserver { NotificationCenter.default.removeObserver(o) }
         if let o = loopFailureObserver { NotificationCenter.default.removeObserver(o) }
         readyObs?.invalidate()
         readyObs = nil
+        loopStatusObserver?.invalidate()
         loopStatusObserver = nil
         workspaceObservers.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
         workspaceObservers.removeAll()
         if let mouseMonitor { NSEvent.removeMonitor(mouseMonitor) }
         mouseMonitor = nil
-        player.pause(); player.replaceCurrentItem(with: nil)
         overlay.removeChildWindow(skipWin); overlay.removeChildWindow(subWin)
         skipWin.orderOut(nil); subWin.orderOut(nil); overlay.orderOut(nil)
         log("播放结束")

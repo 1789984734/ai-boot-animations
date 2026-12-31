@@ -24,8 +24,11 @@ private struct MP4Structure {
         let body: Range<UInt64>
     }
 
-    private let file: FileHandle
+    private let fd: Int32
     private var remainingBoxes = 16_384
+    private var moovRange: Range<UInt64> = 0..<0
+    private var moovBytes: [UInt8] = []
+    private static let maxCachedMoov: UInt64 = 64 * 1024 * 1024
     private static let topLevel: Set<String> = [
         "ftyp", "moov", "mdat", "free", "skip", "wide", "uuid", "moof", "sidx", "styp", "mfra", "prft", "pdin", "emsg"
     ]
@@ -37,13 +40,12 @@ private struct MP4Structure {
     static func check(_ url: URL) throws {
         let fd = open(url.path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
         guard fd >= 0 else { throw Invalid.container }
-        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-        defer { try? handle.close() }
+        defer { close(fd) }
         var info = stat()
         guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_size > 0 else {
             throw Invalid.container
         }
-        var reader = MP4Structure(file: handle)
+        var reader = MP4Structure(fd: fd)
         try reader.checkMovie(size: UInt64(info.st_size))
     }
 
@@ -58,7 +60,9 @@ private struct MP4Structure {
             $0 != 4 && Self.brands.contains(String(decoding: data[$0..<$0 + 4], as: UTF8.self))
         }) else { throw Invalid.container }
 
-        let movie = try boxes(in: one("moov", in: top))
+        let moov = try one("moov", in: top)
+        cacheMoov(moov)
+        let movie = try boxes(in: moov)
         let tracks = movie.filter { $0.type == "trak" }
         guard try one("mvhd", in: movie).count >= 100, (1...32).contains(tracks.count),
               !movie.contains(where: { ["rmra", "cmov"].contains($0.type) }) else { throw Invalid.container }
@@ -135,9 +139,39 @@ private struct MP4Structure {
         try read(at: offset, count: count).reduce(0) { $0 << 8 | UInt64($1) }
     }
 
+    /// 把整个 moov 一次性读进内存，后面的 box 解析直接切片，避免几十上百次 seek/read 系统调用。
+    private mutating func cacheMoov(_ range: Range<UInt64>) {
+        guard range.count > 0, range.count <= Self.maxCachedMoov else { return }
+        guard let bytes = try? pread(at: range.lowerBound, count: Int(range.count)) else { return }
+        moovRange = range
+        moovBytes = bytes
+    }
+
     private func read(at offset: UInt64, count: Int) throws -> [UInt8] {
-        try file.seek(toOffset: offset)
-        guard let bytes = try file.read(upToCount: count), bytes.count == count else { throw Invalid.container }
-        return Array(bytes)
+        guard count >= 0 else { throw Invalid.container }
+        if !moovBytes.isEmpty, offset >= moovRange.lowerBound,
+           UInt64(count) <= moovRange.upperBound - offset {
+            let start = Int(offset - moovRange.lowerBound)
+            return Array(moovBytes[start..<(start + count)])
+        }
+        return try pread(at: offset, count: count)
+    }
+
+    private func pread(at offset: UInt64, count: Int) throws -> [UInt8] {
+        guard count > 0 else { return [] }
+        var buffer = [UInt8](repeating: 0, count: count)
+        try buffer.withUnsafeMutableBufferPointer { ptr in
+            var done = 0
+            while done < count {
+                let n = Darwin.pread(fd, ptr.baseAddress! + done, count - done, off_t(offset) + off_t(done))
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    throw Invalid.container
+                }
+                guard n > 0 else { throw Invalid.container }
+                done += n
+            }
+        }
+        return buffer
     }
 }

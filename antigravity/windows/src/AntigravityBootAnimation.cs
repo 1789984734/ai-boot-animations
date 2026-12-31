@@ -214,13 +214,15 @@ namespace AntigravityBootAnimation
     {
         public static string FilePath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AntigravityBootAnimation", "log.txt");
         static readonly object Lock = new object();
+        static string createdDir;
         public static void W(string msg)
         {
             try
             {
                 lock (Lock)
                 {
-                    Directory.CreateDirectory(Path.GetDirectoryName(FilePath));
+                    string dir = Path.GetDirectoryName(FilePath);
+                    if (dir != createdDir) { Directory.CreateDirectory(dir); createdDir = dir; }
                     var fi = new FileInfo(FilePath);
                     if (fi.Exists && fi.Length > 2 * 1024 * 1024) fi.Delete();
                     File.AppendAllText(FilePath, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff") + " " + msg + "\r\n", Encoding.UTF8);
@@ -418,6 +420,7 @@ namespace AntigravityBootAnimation
         IntPtr overlayH, topH;
         Grid grid, root;
         int styleFixes;
+        int lastNativeAlpha = -1;
         MediaElement intro, loopA, loopB, activeLoop;
         // 换播放器时：新的那个真正出帧之前，旧的一直盖在上面（不然机器忙的时候会闪黑）
         MediaElement swapFrom, swapTo; DateTime swapT0; bool swapKicked;
@@ -451,8 +454,9 @@ namespace AntigravityBootAnimation
         Border skipBtn;
         DispatcherTimer tick;
         int currentSub = -1;
-        bool introGone, hidden;
+        bool introGone, hidden, pausedHidden;
         Native.RECT lastRect;
+        long lastFrameMoveMs = -1000, lastStyleCheckMs = 0;
 
         // 整窗透明度的渐变
         double alpha, alphaFrom, alphaTo; DateTime alphaT0; double alphaDur = -1; Action alphaThen;
@@ -485,22 +489,22 @@ namespace AntigravityBootAnimation
             }
             else introGone = true;
 
-            // 一个窗口三层：最下面视频（整体调透明度做半透明背景），上面字幕和「跳过」（不跟着变淡）
+            // 一个窗口三层：最下面视频，上面字幕和「跳过」。窗口整体透明度由 DWM 硬件混合（LWA_ALPHA），不用 AllowsTransparency 软件分层
             root = new Grid { Background = Brushes.Transparent };
             root.Children.Add(grid);
             overlay = new Window
             {
-                WindowStyle = WindowStyle.None, AllowsTransparency = true, ResizeMode = ResizeMode.NoResize, ShowInTaskbar = false,
+                WindowStyle = WindowStyle.None, AllowsTransparency = false, ResizeMode = ResizeMode.NoResize, ShowInTaskbar = false,
                 ShowActivated = false, Background = Brushes.Transparent, Content = root,
                 Left = -32000, Top = -32000, Width = 10, Height = 10, Title = "Gemini Boot Animation"
             };
             clickThrough = !withIntro;
             alpha = 0; // 开屏也从透明淡入（0.3 秒），不再一出现就整块黑屏盖上去
-            grid.Opacity = alpha;
             overlay.SourceInitialized += delegate
             {
                 overlayH = new WindowInteropHelper(overlay).Handle;
                 EnsureOverlayStyle(true);
+                ApplyNativeAlpha();
                 // 收系统的睡眠唤醒、显示器亮灭通知（这两种之后视频画面最容易冻住）
                 var hs = HwndSource.FromHwnd(overlayH);
                 if (hs != null) hs.AddHook(WndProc);
@@ -701,7 +705,7 @@ namespace AntigravityBootAnimation
         // 现在没动就再催一次 Play，旧画面继续盖着；还不动交给自愈去重建。
         void CheckSwap()
         {
-            if (swapFrom == null) return;
+            if (swapFrom == null || pausedHidden) return;
             if (swapTo.Position.TotalSeconds > LoopReadyAfter(swapTo, swapFrom == intro ? 0.15 : 0.06))
             {
                 FinishSwap(); return;
@@ -732,6 +736,11 @@ namespace AntigravityBootAnimation
         {
             Panel.SetZIndex(to, 1); Panel.SetZIndex(from, 0);
             activeLoop = to;
+            if (pausedHidden || (hidden && introGone && phase == Phase.Revealed))
+            {
+                pausedHidden = true;
+                try { to.Pause(); } catch { }
+            }
             laps++;
             if (Dev.RecycleEvery > 0 && laps % Dev.RecycleEvery == 0) ReplaceStandby(from);
             else { from.Pause(); from.Position = TimeSpan.Zero; } // 退回第一帧备用（ScrubbingEnabled 让它暂停时也解出这一帧）
@@ -740,7 +749,7 @@ namespace AntigravityBootAnimation
         // 每帧检查重叠交接（只在有 loop-x2.mp4 时）
         void CheckHandoff()
         {
-            if (!overlapLoop || phase == Phase.Done || !introGone || swapFrom != null || activeLoop == null) return;
+            if (!overlapLoop || phase == Phase.Done || !introGone || pausedHidden || swapFrom != null || activeLoop == null) return;
             if (handFrom != null && handFrom != activeLoop) { handFrom = null; handTo = null; } // 被重建 / 老办法接走了
             var cur = activeLoop;
             if (!cur.NaturalDuration.HasTimeSpan) return;
@@ -838,6 +847,11 @@ namespace AntigravityBootAnimation
             activeLoop = loopA; // MakePlayer 里已经 Play 了；activeLoop 是它，打开后不会被停在第一帧
             verifying = !sourceChanged;
             lastMoveMs = now; lastPos = -1;
+            if (pausedHidden || (hidden && introGone && phase == Phase.Revealed))
+            {
+                pausedHidden = true;
+                try { activeLoop.Pause(); } catch { }
+            }
             return true;
         }
 
@@ -923,6 +937,11 @@ namespace AntigravityBootAnimation
             activeLoop = loopA;
             BeginSwap(intro, loopA); // 开屏停在最后一帧盖着，循环段动起来再撤
             if (phase == Phase.Intro) Reveal(false);
+            if (hidden && introGone && phase == Phase.Revealed)
+            {
+                pausedHidden = true;
+                try { loopA.Pause(); } catch { }
+            }
             CloseTop();
         }
 
@@ -931,16 +950,16 @@ namespace AntigravityBootAnimation
             if (skipBtn != null) skipBtn.Visibility = Visibility.Collapsed;
         }
 
-        // ── 每 15ms：跟随窗口、字幕、渐变 ──
+        // ── 定时 Tick：跟随窗口、字幕、渐变（间隔自适应，稳态 50ms / 20Hz）──
         void Tick()
         {
             if (phase == Phase.Done) return;
             Follow(false);
             if (phase == Phase.Done) return;
-            EnsureOverlayStyle(false);
+            long now = clock.ElapsedMilliseconds;
+            if (now >= lastStyleCheckMs + 500) { lastStyleCheckMs = now; EnsureOverlayStyle(false); }
             CheckSwap();
             CheckHandoff();
-            long now = clock.ElapsedMilliseconds;
             CheckRetire(now);
             DevHooks(now);
             if (pendingAt > 0 && now >= pendingAt && !hidden && phase == Phase.Revealed && introGone)
@@ -968,6 +987,21 @@ namespace AntigravityBootAnimation
                 intro.Volume = volFrom + (volTo - volFrom) * k;
                 if (k >= 1) volDur = -1;
             }
+            UpdateTickInterval();
+        }
+
+        void UpdateTickInterval()
+        {
+            if (tick == null) return;
+            long now = clock.ElapsedMilliseconds;
+            double ms;
+            if (phase == Phase.Done) return;
+            if (alphaDur >= 0 || volDur >= 0 || swapFrom != null || handTo != null || retiring != null || !introGone) ms = 15;
+            else if (now - lastFrameMoveMs < 150) ms = 16;
+            else if (hidden) ms = 250;
+            else ms = 50;
+            var iv = TimeSpan.FromMilliseconds(ms);
+            if (tick.Interval != iv) tick.Interval = iv;
         }
 
         /// 跟着 Antigravity 窗口移动、缩放；Antigravity 最小化或藏到托盘时一起藏起来；Antigravity 关了就收工
@@ -981,12 +1015,40 @@ namespace AntigravityBootAnimation
             bool vis = Native.IsWindowVisible(Target.Hwnd) && !Native.IsIconic(Target.Hwnd) && !Native.Cloaked(Target.Hwnd);
             if (!vis)
             {
-                if (!hidden) { hidden = true; ShowAll(false); }
+                if (!hidden)
+                {
+                    hidden = true; ShowAll(false);
+                    if (phase == Phase.Revealed && introGone)
+                    {
+                        try
+                        {
+                            if (loopA != null) loopA.Pause();
+                            if (loopB != null) loopB.Pause();
+                            if (swapTo != null) swapTo.Pause();
+                        }
+                        catch { }
+                        pausedHidden = true;
+                    }
+                }
                 return;
             }
             if (hidden)
             {
                 hidden = false; ShowAll(true); force = true;
+                if (pausedHidden)
+                {
+                    pausedHidden = false;
+                    if (phase != Phase.Done)
+                    {
+                        try
+                        {
+                            if (activeLoop != null) activeLoop.Play();
+                            if (swapFrom != null && swapTo != null) swapTo.Play();
+                        }
+                        catch { }
+                    }
+                    lastMoveMs = clock.ElapsedMilliseconds; lastPos = -1;
+                }
                 // 循环背景阶段：先透明再 0.35 秒淡回去，盖住 Claude 还原动画和视频层刚恢复时的那一下
                 if (phase == Phase.Revealed && alphaDur < 0) { SetAlpha(0); RampAlpha(config.ResidualAlpha, 0.35, null); }
             }
@@ -994,6 +1056,7 @@ namespace AntigravityBootAnimation
             if (!Native.Bounds(Target.Hwnd, out r)) return;
             if (!force && r.Left == lastRect.Left && r.Top == lastRect.Top && r.Right == lastRect.Right && r.Bottom == lastRect.Bottom) return;
             lastRect = r;
+            lastFrameMoveMs = clock.ElapsedMilliseconds;
             uint f = Native.SWP_NOZORDER | Native.SWP_NOACTIVATE | Native.SWP_NOOWNERZORDER;
             if (overlayH != IntPtr.Zero) Native.SetWindowPos(overlayH, IntPtr.Zero, r.Left, r.Top, r.Right - r.Left, r.Bottom - r.Top, f);
             if (topH != IntPtr.Zero) Native.SetWindowPos(topH, IntPtr.Zero, r.Left, r.Top, r.Right - r.Left, r.Bottom - r.Top, f);
@@ -1006,24 +1069,35 @@ namespace AntigravityBootAnimation
             if (topH != IntPtr.Zero) Native.ShowWindow(topH, cmd);
         }
 
-        /// 分层（整窗半透明）+ 不出现在任务栏 + 不抢焦点；透出后再加点击穿透。被冲掉就补回来
+        /// 分层（整窗常量透明度）+ 不出现在任务栏 + 不抢焦点；透出后再加点击穿透。被冲掉就补回来
         void EnsureOverlayStyle(bool force)
         {
             if (overlayH == IntPtr.Zero) return;
             long ex = Native.GetLong(overlayH, Native.GWL_EXSTYLE);
-            long want = (ex | Native.WS_EX_TOOLWINDOW | Native.WS_EX_NOACTIVATE) & ~Native.WS_EX_APPWINDOW;
+            long want = (ex | Native.WS_EX_LAYERED | Native.WS_EX_TOOLWINDOW | Native.WS_EX_NOACTIVATE) & ~Native.WS_EX_APPWINDOW;
             if (clickThrough) want |= Native.WS_EX_TRANSPARENT;
             if (want != ex && styleFixes < 20)
             {
                 if (!force) { styleFixes++; Log.W("浮层样式被改过，已补回 0x" + ex.ToString("X") + " → 0x" + want.ToString("X")); }
                 Native.SetLong(overlayH, Native.GWL_EXSTYLE, want);
+                lastNativeAlpha = -1;
+                ApplyNativeAlpha();
             }
         }
 
         void SetAlpha(double a)
         {
             alpha = Math.Max(0, Math.Min(1, a));
-            grid.Opacity = alpha;
+            ApplyNativeAlpha();
+        }
+
+        // 整窗透明度由 SetLayeredWindowAttributes(LWA_ALPHA) 交给 DWM 硬件混合，grid.Opacity 保持 1，不要改回 grid.Opacity
+        void ApplyNativeAlpha()
+        {
+            if (overlayH == IntPtr.Zero) return;
+            int b = Math.Max(0, Math.Min(255, (int)Math.Round(alpha * 255.0)));
+            if (b == lastNativeAlpha) return;
+            if (Native.SetLayeredWindowAttributes(overlayH, 0u, (byte)b, Native.LWA_ALPHA)) lastNativeAlpha = b;
         }
 
         void RampAlpha(double to, double seconds, Action then)

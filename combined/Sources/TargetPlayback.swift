@@ -19,15 +19,8 @@ final class TargetPlayback {
         guard config.loopBackground, config.availableLoopVideoURL != nil else { return }
         cancelPending()
         show?.teardown()
-        let pid = application.processIdentifier
-        let deadline = Date().addingTimeInterval(30)
-        let timer = Timer.scheduledTimer(withTimeInterval: 0.08, repeats: true) { [weak self] timer in
-            MainActor.assumeIsolated {
-                guard let self else { timer.invalidate(); return }
-                self.waitForWindow(application, pid: pid, deadline: deadline)
-            }
-        }
-        pending = (pid, timer)
+        scheduleWindowCheck(application, pid: application.processIdentifier,
+                            deadline: Date().addingTimeInterval(30), delay: 0.12)
     }
 
     func applicationTerminated(_ application: NSRunningApplication) {
@@ -76,12 +69,27 @@ final class TargetPlayback {
         }
     }
 
-    private func waitForWindow(_ application: NSRunningApplication, pid: pid_t, deadline: Date) {
+    private func scheduleWindowCheck(_ application: NSRunningApplication, pid: pid_t, deadline: Date, delay: TimeInterval) {
+        pending?.timer.invalidate()
+        let timer = Timer(timeInterval: delay, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.waitForWindow(application, pid: pid, deadline: deadline, nextDelay: min(0.6, delay * 1.5))
+            }
+        }
+        timer.tolerance = min(0.1, delay * 0.1)
+        pending = (pid, timer)
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    private func waitForWindow(_ application: NSRunningApplication, pid: pid_t, deadline: Date, nextDelay: TimeInterval) {
         guard !application.isTerminated, Date() < deadline else {
             cancelPending()
             return
         }
-        guard let window = findTargetWindow(pid: pid) else { return }
+        guard let window = findTargetWindow(pid: pid) else {
+            scheduleWindowCheck(application, pid: pid, deadline: deadline, delay: nextDelay)
+            return
+        }
         let config = settings()
         guard config.loopBackground, let video = config.availableLoopVideoURL.flatMap(LocalMP4.init) else {
             cancelPending()
